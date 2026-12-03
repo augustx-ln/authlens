@@ -186,6 +186,9 @@ impl BinXml {
     fn event_data(&mut self, event: &LiveEvent) -> Result<(), String> {
         let is_http = event.kind == "http";
         let is_icmp = event.kind == "icmp";
+        let is_host = event.kind == "host";
+        let is_dns = event.kind == "dns";
+        let is_network = event.kind == "network" || is_dns;
         let values = [
             (
                 "EventType",
@@ -193,13 +196,35 @@ impl BinXml {
                     "HTTP request"
                 } else if is_icmp {
                     "ICMP packet"
+                } else if is_host {
+                    "Windows host event"
+                } else if is_dns {
+                    "DNS query"
+                } else if is_network {
+                    "Network flow"
                 } else {
                     "TCP connection"
                 },
             ),
             ("SourceAddress", event.source.as_str()),
+            (
+                "DestinationAddress",
+                event.destination_ip.as_deref().unwrap_or(""),
+            ),
+            ("SourcePort", ""),
             ("DestinationPort", ""),
-            ("Protocol", if is_icmp { "ICMP" } else { "TCP" }),
+            (
+                "Protocol",
+                event.protocol.as_deref().unwrap_or(if is_icmp {
+                    "ICMP"
+                } else if is_host {
+                    "HOST"
+                } else if is_dns {
+                    "DNS"
+                } else {
+                    "TCP"
+                }),
+            ),
             ("Detail", ""),
             ("ResponseStatus", ""),
         ];
@@ -207,12 +232,15 @@ impl BinXml {
             .into_iter()
             .map(|(name, value)| (name, value.to_owned()))
             .collect();
-        if !is_icmp {
-            fields[2].1 = event.port.to_string();
+        fields[3].1 = event
+            .source_port
+            .map_or_else(String::new, |port| port.to_string());
+        if !is_icmp && !is_host && !is_dns && event.port > 0 {
+            fields[4].1 = event.port.to_string();
         }
-        fields[4].1 = event.detail.clone();
+        fields[6].1 = event.detail.clone();
         if is_http {
-            fields[5].1 = event
+            fields[7].1 = event
                 .status
                 .map_or_else(String::new, |status| status.to_string());
         }
@@ -224,11 +252,66 @@ impl BinXml {
             ("Reason", &event.reason),
             ("UserAgent", &event.user_agent),
             ("SourceSensor", &event.source_sensor),
+            ("MonitorSessionId", &event.monitor_session_id),
+            ("SessionRef", &event.session_ref),
+            ("ActorRole", &event.actor_role),
+            ("SensorSessionId", &event.sensor_session_id),
+            ("HostChannel", &event.host_channel),
+            ("CredentialPairRef", &event.credential_pair_ref),
+            ("FlowDirection", &event.direction),
+            ("DnsQuery", &event.dns_query),
+            ("DnsRecordType", &event.dns_type),
         ] {
             if let Some(value) = value {
                 fields.push((name, value.clone()));
             }
         }
+        for (name, value) in [
+            (
+                "HostEventId",
+                event.host_event_id.map(|value| value.to_string()),
+            ),
+            (
+                "HostRecordId",
+                event.host_record_id.map(|value| value.to_string()),
+            ),
+            (
+                "AmountMinor",
+                event.amount_minor.map(|value| value.to_string()),
+            ),
+            (
+                "RecordCount",
+                event.record_count.map(|value| value.to_string()),
+            ),
+            (
+                "RequestDurationMs",
+                event.request_duration_ms.map(|value| value.to_string()),
+            ),
+            ("BytesSent", event.bytes_sent.map(|value| value.to_string())),
+            (
+                "BytesReceived",
+                event.bytes_received.map(|value| value.to_string()),
+            ),
+        ] {
+            if let Some(value) = value {
+                fields.push((name, value));
+            }
+        }
+        for (name, value) in [
+            ("EventSequence", event.sequence),
+            ("ReceivedAtMs", event.received_at_ms),
+            ("ServerTimeMs", event.server_time_ms),
+            ("SensorSequence", event.sensor_sequence),
+            ("EventsOutsideRetention", event.events_outside_retention),
+            ("SensorSequenceGaps", event.sensor_sequence_gaps),
+        ] {
+            if let Some(value) = value {
+                fields.push((name, value.to_string()));
+            }
+        }
+        fields.push(("CookieAnomaly", event.cookie_anomaly.to_string()));
+        fields.push(("RoleChangeAttempt", event.role_change_attempt.to_string()));
+        fields.push(("SqlInjectionSignal", event.sql_injection_signal.to_string()));
         self.element("EventData", &[], |xml| {
             for (name, value) in &fields {
                 xml.text_element("Data", value, &[("Name", (*name).into())])?;
@@ -357,6 +440,8 @@ fn event_id(event: &LiveEvent) -> u32 {
     match event.kind.as_str() {
         "http" => 1001,
         "icmp" => 1002,
+        "host" => 1003,
+        "network" | "dns" => 1004,
         _ => 1000,
     }
 }

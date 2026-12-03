@@ -5,4 +5,6 @@
 /.env*
 !.env.example
 /.playwright-cli/
+/web/.playwright-cli/
 /output/playwright/
+/Harborline-Lab/

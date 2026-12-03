@@ -1,0 +1,62 @@
+.system-health { display: grid; gap: 12px; margin: 0; }
+.system-health-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.system-health-metrics > div { display: grid; align-content: center; gap: 2px; min-height: 76px; padding: 8px 14px; border: 1px solid var(--live-border); border-radius: 11px; background: var(--live-panel); }
+.system-health-metrics span { color: var(--live-secondary); font-size: 12px; }
+.system-health-metrics strong { color: var(--live-text); font-size: 27px; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.system-health-metrics small { color: var(--live-muted); font-size: 11px; line-height: 1.35; }
+.system-health-metrics .is-warning { border-color: #7f6236; }
+.system-health-metrics .is-warning strong { color: var(--live-amber); }
+.system-health-loading { padding: 16px; }
+.system-health-message, .system-health-empty { margin: 0; color: var(--live-muted); font-size: 13px; }
+.system-health-loading button { justify-self: start; min-height: 36px; padding: 0 12px; border: 1px solid var(--live-border); border-radius: 8px; background: var(--live-raised); color: var(--live-text); font: inherit; cursor: pointer; }
+.system-sensors, .system-assets { display: flex; min-width: 0; min-height: 0; flex-direction: column; margin: 0; }
+.system-sensors .live-panel-heading, .system-assets .live-panel-heading { min-height: 62px; padding: 11px 16px; }
+.system-sensors .live-panel-heading h2, .system-assets .live-panel-heading h2 { font-size: 16px; }
+.system-sensor-refresh { display: flex; align-items: center; gap: 10px; }
+.system-sensor-refresh > span { color: var(--live-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.system-sensor-refresh button { min-height: 34px; padding: 0 11px; border: 1px solid var(--live-border); border-radius: 8px; background: var(--live-raised); color: var(--live-text); font: inherit; font-size: 11px; font-weight: 700; cursor: pointer; }
+.system-sensor-refresh button:hover:not(:disabled) { border-color: var(--live-mint); color: var(--live-mint); }
+.system-sensor-refresh button:disabled { opacity: .65; cursor: progress; }
+.system-health-notice { margin: 0; padding: 9px 16px; border-bottom: 1px solid var(--live-soft-border); background: #2a2115; color: var(--live-amber); font-size: 12px; line-height: 1.4; }
+.system-sensor-controls { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--live-soft-border); }
+.system-sensor-controls > span { color: var(--live-muted); font-size: 11px; text-align: right; }
+.system-sensor-filters { display: flex; flex-wrap: wrap; gap: 6px; }
+.system-sensor-filters button { display: inline-flex; align-items: center; gap: 7px; min-height: 31px; padding: 0 10px; border: 1px solid var(--live-border); border-radius: 8px; background: #0d1821; color: var(--live-secondary); font: inherit; font-size: 11px; cursor: pointer; }
+.system-sensor-filters button:hover { border-color: #52717d; color: var(--live-text); }
+.system-sensor-filters button[aria-pressed="true"] { border-color: #397c6b; background: #15342d; color: var(--live-mint); }
+.system-sensor-filters button span { color: inherit; font-variant-numeric: tabular-nums; font-weight: 750; }
+.system-sensor-list { min-height: 0; flex: 1; overflow: auto; scrollbar-color: #45606d transparent; scrollbar-width: thin; }
+.system-sensor-list table, .system-assets table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.system-sensor-list table { min-width: 860px; }
+.system-sensor-list th, .system-sensor-list td, .system-assets th, .system-assets td { padding: 9px 12px; border-bottom: 1px solid var(--live-soft-border); color: var(--live-secondary); text-align: left; white-space: nowrap; }
+.system-sensor-list th, .system-assets th { position: sticky; top: 0; z-index: 1; background: var(--live-panel); color: var(--live-muted); font-size: 11px; font-weight: 700; }
+.system-sensor-list tbody tr:hover, .system-assets tbody tr:hover { background: #172630; }
+.system-sensor-name { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 4px 9px; min-width: 190px; }
+.system-sensor-name strong { overflow: hidden; color: var(--live-text); font-size: 12px; text-overflow: ellipsis; }
+.system-sensor-name code { grid-column: 2; color: var(--live-muted); font: 10px/1.3 ui-monospace, SFMono-Regular, Consolas, monospace; }
+.system-sensor-status { grid-row: span 2; display: inline-flex; align-items: center; gap: 6px; color: var(--live-secondary); font-size: 10px; font-weight: 750; text-transform: capitalize; }
+.system-sensor-status i { width: 7px; height: 7px; border-radius: 50%; background: var(--live-muted); }
+.system-sensor-status.is-active { color: var(--live-mint); }
+.system-sensor-status.is-active i { background: var(--live-mint); box-shadow: 0 0 0 4px #62e0bd15; }
+.system-sensor-status.is-quiet { color: var(--live-blue); }
+.system-sensor-status.is-quiet i { background: var(--live-blue); }
+.system-sensor-status.is-stale { color: var(--live-amber); }
+.system-sensor-status.is-stale i { background: var(--live-amber); }
+.system-sensor-list td, .system-assets td { font-variant-numeric: tabular-nums; }
+.system-sensor-list td.has-gaps { color: var(--live-amber); font-weight: 750; }
+.system-health-empty { padding: 20px 16px; }
+.system-assets-scroll { min-height: 0; overflow-x: auto; overflow-y: auto; scrollbar-color: #45606d transparent; scrollbar-width: thin; }
+.system-assets table { min-width: 780px; }
+.system-assets th, .system-assets td { padding: 8px 12px; }
+.system-assets td strong { color: var(--live-text); font-size: 12px; }
+
+@media (max-width: 1000px) {
+  .system-health-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 700px) {
+  .system-health-metrics { grid-template-columns: minmax(0, 1fr); }
+  .system-sensor-controls { align-items: flex-start; flex-direction: column; }
+  .system-sensor-controls > span { text-align: left; }
+  .system-sensors .live-panel-heading { align-items: flex-start; }
+  .system-sensor-refresh { align-items: flex-end; flex-direction: column; gap: 5px; }
+}

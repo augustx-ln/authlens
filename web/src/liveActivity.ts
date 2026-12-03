@@ -5,11 +5,14 @@ export type ActivityBucket = {
   http: number
   tcp: number
   icmp: number
+  host: number
+  network: number
+  dns: number
   findings: number
 }
 
 export function activityBuckets(
-  events: { atMs: number; kind: 'http' | 'connection' | 'icmp' }[],
+  events: { atMs: number; kind: 'http' | 'connection' | 'icmp' | 'host' | 'network' | 'dns' }[],
   findings: { lastMs: number }[],
   now: number,
   minutes = 15,
@@ -20,12 +23,15 @@ export function activityBuckets(
     http: 0,
     tcp: 0,
     icmp: 0,
+    host: 0,
+    network: 0,
+    dns: 0,
     findings: 0,
   }))
 
   for (const event of events) {
     const index = Math.floor((event.atMs - start) / MINUTE)
-    if (index >= 0 && index < minutes) buckets[index][event.kind === 'http' ? 'http' : event.kind === 'icmp' ? 'icmp' : 'tcp']++
+    if (index >= 0 && index < minutes) buckets[index][event.kind === 'http' ? 'http' : event.kind === 'icmp' ? 'icmp' : event.kind === 'host' ? 'host' : event.kind === 'network' ? 'network' : event.kind === 'dns' ? 'dns' : 'tcp']++
   }
   for (const finding of findings) {
     const index = Math.floor((finding.lastMs - start) / MINUTE)

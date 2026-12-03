@@ -1,0 +1,4 @@
+services:
+  lab:
+    ports:
+      - "${LAB_BIND_IP:?Set LAB_BIND_IP to your Kali-facing Windows IP}:8080-8087:8080-8087"

@@ -206,7 +206,7 @@ main.report-layout { width: min(100% - 24px, 1520px); }
 .event-section.with-source { --column-event: 21%; --column-result: 7%; --column-account: 12%; --column-actor: 12%; --column-address: 11%; --column-platform: 7%; --column-eight: 11%; --column-nine: 6%; }
 .event-section.compact { --column-event: 25%; --column-account: 15%; --column-actor: 15%; --column-address: 14%; --column-platform: 10%; }
 .event-section.compact.with-source { --column-event: 22%; --column-account: 14%; --column-actor: 14%; --column-address: 12%; --column-platform: 7%; --column-eight: 10%; }
-table { width: 100%; min-width: 1260px; table-layout: fixed; border-collapse: collapse; text-align: left; white-space: nowrap; }
+.event-section table { width: 100%; min-width: 1260px; table-layout: fixed; border-collapse: collapse; text-align: left; white-space: nowrap; }
 .event-section.compact table { min-width: 1160px; }
 .event-section.compact.with-source table { min-width: 1260px; }
 .event-section th:nth-child(1) { width: var(--column-time); }

@@ -1,0 +1,57 @@
+.detection-coverage {
+  display: grid;
+  grid-template-columns: minmax(0, 1.95fr) minmax(490px, .92fr);
+  grid-template-rows: auto minmax(320px, 1.25fr) minmax(255px, 1.15fr);
+  grid-template-areas:
+    "metrics metrics"
+    "sensors rules"
+    "assets rules";
+  gap: 12px;
+  min-height: 700px;
+  height: calc(100dvh - 240px);
+}
+
+.detection-coverage > .system-health { display: contents; }
+.detection-coverage .system-health-metrics { grid-area: metrics; margin: 0; }
+.detection-coverage > .system-health > .system-health-loading { grid-area: metrics; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.detection-coverage .system-sensors { grid-area: sensors; }
+.detection-coverage .system-assets { grid-area: assets; }
+.detection-coverage .system-sensor-list, .detection-coverage .system-assets-scroll { flex: 1; min-height: 0; }
+
+.detection-coverage .rule-settings { grid-area: rules; display: flex; min-width: 0; min-height: 0; flex-direction: column; margin: 0; }
+.detection-coverage .rule-settings .live-panel-heading { min-height: 62px; padding: 11px 16px; }
+.detection-coverage .rule-settings .live-panel-heading h2 { font-size: 16px; }
+.detection-coverage .rule-settings-toolbar { align-items: stretch; flex-direction: column; gap: 9px; padding: 12px 14px; }
+.detection-coverage .rule-settings-toolbar input { width: 100%; height: 42px; font-size: 13px; }
+.detection-coverage .rule-settings-toolbar p { color: var(--live-secondary); font-size: 12px; line-height: 1.4; }
+.detection-coverage .rule-settings-message { padding: 10px 14px; font-size: 12px; }
+.detection-coverage .rule-settings-list { min-height: 0; flex: 1; max-height: none; overflow-y: auto; scrollbar-color: #45606d transparent; scrollbar-width: thin; }
+.detection-coverage .rule-settings-row { grid-template-columns: 38px minmax(0, 1fr) 84px 62px; gap: 9px; min-height: 70px; padding: 10px 12px; }
+.detection-coverage .rule-settings-row strong { font-size: 13px; line-height: 1.3; }
+.detection-coverage .rule-settings-row small { display: block; overflow: visible; color: var(--live-secondary); font-size: 11px; line-height: 1.35; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; }
+.detection-coverage .rule-settings-row code { font-size: 10px; }
+.detection-coverage .rule-settings-row select, .detection-coverage .rule-settings-row button { min-width: 0; height: 36px; padding: 0 7px; font-size: 12px; }
+
+@media (max-width: 1180px) {
+  .detection-coverage {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(420px, auto) minmax(280px, auto) minmax(600px, auto);
+    grid-template-areas: "metrics" "sensors" "assets" "rules";
+    height: auto;
+    min-height: 0;
+  }
+  .detection-coverage .system-sensors { min-height: 440px; }
+  .detection-coverage .system-assets { min-height: 280px; }
+  .detection-coverage .rule-settings { min-height: 600px; }
+}
+
+@media (max-width: 700px) {
+  .detection-coverage .system-health-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .detection-coverage .rule-settings-row { grid-template-columns: 34px minmax(0, 1fr) 76px 56px; gap: 6px; padding: 9px; }
+}
+
+@media (max-width: 440px) {
+  .detection-coverage .system-health-metrics { grid-template-columns: minmax(0, 1fr); }
+  .detection-coverage .rule-settings-row { grid-template-columns: 34px minmax(0, 1fr) 76px; }
+  .detection-coverage .rule-settings-row button { grid-column: 2 / -1; }
+}

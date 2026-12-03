@@ -15,10 +15,10 @@ const SPRAY_ACCOUNTS: usize = 5;
 const SPRAY_FAILURES: usize = 8;
 const TEN_MINUTES: i64 = 10 * 60;
 const THIRTY_MINUTES: i64 = 30 * 60;
-const MAX_LIVE_EVENTS: usize = 500;
+const MAX_LIVE_EVENTS: usize = MAX_EVENTS;
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 struct LiveEvent {
     at_ms: u64,
     source: String,
@@ -33,6 +33,34 @@ struct LiveEvent {
     reason: Option<String>,
     user_agent: Option<String>,
     source_sensor: Option<String>,
+    sequence: Option<u64>,
+    monitor_session_id: Option<String>,
+    received_at_ms: Option<u64>,
+    server_time_ms: Option<u64>,
+    session_ref: Option<String>,
+    actor_role: Option<String>,
+    sensor_session_id: Option<String>,
+    sensor_sequence: Option<u64>,
+    host_event_id: Option<u32>,
+    host_record_id: Option<u64>,
+    host_channel: Option<String>,
+    amount_minor: Option<u64>,
+    record_count: Option<u32>,
+    credential_pair_ref: Option<String>,
+    request_duration_ms: Option<u32>,
+    destination_ip: Option<String>,
+    source_port: Option<u16>,
+    protocol: Option<String>,
+    direction: Option<String>,
+    dns_query: Option<String>,
+    dns_type: Option<String>,
+    bytes_sent: Option<u64>,
+    bytes_received: Option<u64>,
+    sql_injection_signal: bool,
+    cookie_anomaly: bool,
+    role_change_attempt: bool,
+    events_outside_retention: Option<u64>,
+    sensor_sequence_gaps: Option<u64>,
 }
 
 #[derive(Clone, Serialize)]
@@ -64,6 +92,30 @@ struct LabObservation {
     action: Option<String>,
     actor: Option<String>,
     target: Option<String>,
+    user_agent: Option<String>,
+    sequence: Option<u64>,
+    monitor_session_id: Option<String>,
+    received_at_ms: Option<u64>,
+    server_time_ms: Option<u64>,
+    session_ref: Option<String>,
+    actor_role: Option<String>,
+    sensor_session_id: Option<String>,
+    sensor_sequence: Option<u64>,
+    amount_minor: Option<u64>,
+    record_count: Option<u32>,
+    credential_pair_ref: Option<String>,
+    request_duration_ms: Option<u32>,
+    destination_ip: Option<String>,
+    protocol: Option<String>,
+    direction: Option<String>,
+    dns_query: Option<String>,
+    dns_type: Option<String>,
+    bytes_sent: Option<u64>,
+    sql_injection_signal: bool,
+    cookie_anomaly: bool,
+    role_change_attempt: bool,
+    events_outside_retention: Option<u64>,
+    sensor_sequence_gaps: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -442,8 +494,20 @@ fn parse_evtx_record(xml: &str, source_file: &str) -> Result<Option<AuthEvent>, 
     let Some(event_id) = event_id.filter(|id| {
         matches!(
             *id,
-            4624 | 4625 | 4672 | 4720 | 4722 | 4724 | 4725 | 4728 | 4732 | 4756
-        ) || (authlens_live && matches!(*id, 1000 | 1001 | 1002))
+            4624 | 4625
+                | 4672
+                | 4698
+                | 4720
+                | 4722
+                | 4724
+                | 4725
+                | 4728
+                | 4732
+                | 4756
+                | 1100
+                | 1102
+                | 4719
+        ) || (authlens_live && matches!(*id, 1000 | 1001 | 1002 | 1003 | 1004))
     }) else {
         return Ok(None);
     };
@@ -498,6 +562,52 @@ fn parse_evtx_record(xml: &str, source_file: &str) -> Result<Option<AuthEvent>, 
             "ICMP packet observed",
             get(&["Target"]),
             None,
+            "activity",
+        ),
+        1003 if authlens_live => (
+            "host_activity",
+            "Windows host event observed",
+            get(&["Target"]),
+            get(&["Actor"]),
+            "activity",
+        ),
+        1004 if authlens_live => (
+            "network_activity",
+            if get(&["EventType"]) == Some("DNS query") {
+                "DNS query observed"
+            } else {
+                "Network flow observed"
+            },
+            get(&["Target"]),
+            None,
+            "activity",
+        ),
+        4698 => (
+            "persistence",
+            "Windows scheduled task created",
+            get(&["TaskName"]),
+            get(&["SubjectUserName"]),
+            "activity",
+        ),
+        1102 => (
+            "host_activity",
+            "Windows Security event log cleared",
+            get(&["SubjectUserName"]).or(Some("Security log")),
+            get(&["SubjectUserName"]),
+            "activity",
+        ),
+        1100 => (
+            "host_activity",
+            "Windows Event Log service shut down",
+            Some("Windows Event Log"),
+            None,
+            "activity",
+        ),
+        4719 => (
+            "host_activity",
+            "Windows audit policy changed",
+            Some("Windows audit policy"),
+            get(&["SubjectUserName"]),
             "activity",
         ),
         4624 => (
@@ -593,6 +703,33 @@ fn parse_evtx_record(xml: &str, source_file: &str) -> Result<Option<AuthEvent>, 
             get(&["Detail"]).unwrap_or("Unknown"),
             get(&["Reason"]).unwrap_or("unknown result")
         ),
+        1003 if authlens_live => format!(
+            "Windows host signal: {} ({}; channel {}; Event {}, record {})",
+            get(&["Action"]).unwrap_or("Unknown"),
+            get(&["Detail"]).unwrap_or("Unknown"),
+            get(&["HostChannel"]).unwrap_or("unknown channel"),
+            get(&["HostEventId"]).unwrap_or("unknown"),
+            get(&["HostRecordId"]).unwrap_or("unknown")
+        ),
+        1004 if authlens_live => format!(
+            "{}: {}{}{}",
+            get(&["EventType"]).unwrap_or("Network event"),
+            get(&["Detail"]).unwrap_or("Unknown"),
+            get(&["SourcePort"])
+                .map(|port| format!(" (source port {port})"))
+                .unwrap_or_default(),
+            get(&["BytesSent"])
+                .zip(get(&["BytesReceived"]))
+                .map(|(sent, received)| format!(" · {sent} bytes sent, {received} received"))
+                .unwrap_or_default()
+        ),
+        4698 => format!(
+            "Windows scheduled task created: {}",
+            get(&["TaskName"]).unwrap_or("Unknown")
+        ),
+        1102 => "Windows Security event log cleared".to_string(),
+        1100 => "Windows Event Log service shut down".to_string(),
+        4719 => "Windows audit policy changed".to_string(),
         4672 => format!(
             "Special privileges assigned: {}",
             get(&["PrivilegeList"]).unwrap_or("Unknown")
@@ -617,6 +754,9 @@ fn parse_evtx_record(xml: &str, source_file: &str) -> Result<Option<AuthEvent>, 
             1000 => "connection",
             1001 => "http",
             1002 => "icmp",
+            1003 => "host",
+            1004 if get(&["EventType"]) == Some("DNS query") => "dns",
+            1004 => "network",
             _ => "unknown",
         }
         .to_string(),
@@ -626,6 +766,31 @@ fn parse_evtx_record(xml: &str, source_file: &str) -> Result<Option<AuthEvent>, 
         action: get(&["Action"]).map(str::to_string),
         actor: get(&["Actor"]).map(str::to_string),
         target: get(&["Target"]).map(str::to_string),
+        user_agent: get(&["UserAgent"]).map(str::to_string),
+        sequence: get(&["EventSequence"]).and_then(|value| value.parse().ok()),
+        monitor_session_id: get(&["MonitorSessionId"]).map(str::to_string),
+        received_at_ms: get(&["ReceivedAtMs"]).and_then(|value| value.parse().ok()),
+        server_time_ms: get(&["ServerTimeMs"]).and_then(|value| value.parse().ok()),
+        session_ref: get(&["SessionRef"]).map(str::to_string),
+        actor_role: get(&["ActorRole"]).map(str::to_string),
+        sensor_session_id: get(&["SensorSessionId"]).map(str::to_string),
+        sensor_sequence: get(&["SensorSequence"]).and_then(|value| value.parse().ok()),
+        amount_minor: get(&["AmountMinor"]).and_then(|value| value.parse().ok()),
+        record_count: get(&["RecordCount"]).and_then(|value| value.parse().ok()),
+        credential_pair_ref: get(&["CredentialPairRef"]).map(str::to_string),
+        request_duration_ms: get(&["RequestDurationMs"]).and_then(|value| value.parse().ok()),
+        destination_ip: get(&["DestinationAddress"]).map(str::to_string),
+        protocol: get(&["Protocol"]).map(str::to_string),
+        direction: get(&["FlowDirection"]).map(str::to_string),
+        dns_query: get(&["DnsQuery"]).map(str::to_string),
+        dns_type: get(&["DnsRecordType"]).map(str::to_string),
+        bytes_sent: get(&["BytesSent"]).and_then(|value| value.parse().ok()),
+        sql_injection_signal: get(&["SqlInjectionSignal"]) == Some("true"),
+        cookie_anomaly: get(&["CookieAnomaly"]) == Some("true"),
+        role_change_attempt: get(&["RoleChangeAttempt"]) == Some("true"),
+        events_outside_retention: get(&["EventsOutsideRetention"])
+            .and_then(|value| value.parse().ok()),
+        sensor_sequence_gaps: get(&["SensorSequenceGaps"]).and_then(|value| value.parse().ok()),
     });
     Ok(Some(AuthEvent {
         timestamp: timestamp.to_string(),
@@ -823,7 +988,7 @@ fn detect(events: &[AuthEvent]) -> Vec<Alert> {
         let (technique, technique_name) = if event.action.starts_with("Member added to ") {
             ("T1098.007", "Additional Local or Domain Groups")
         } else if event.action.ends_with("user account created") {
-            ("T1136", "Create Account")
+            ("T1136.001", "Create Account: Local Account")
         } else {
             ("", "Account management activity")
         };
@@ -851,10 +1016,38 @@ fn detect(events: &[AuthEvent]) -> Vec<Alert> {
             technique_name: technique_name.to_string(),
         });
     }
+    for (index, event) in events.iter().enumerate().filter(|(_, event)| {
+        matches!(event.event_id, Some(4698 | 1100 | 1102 | 4719)) && event.outcome == "activity"
+    }) {
+        let (technique, technique_name, severity) = match event.event_id {
+            Some(4698) => ("T1053.005", "Scheduled Task/Job: Scheduled Task", "Medium"),
+            Some(1102) => ("T1685.005", "Clear Windows Event Logs", "High"),
+            Some(1100 | 4719) => ("T1685.001", "Disable or Modify Windows Event Log", "High"),
+            _ => ("", "Windows host event", "Info"),
+        };
+        alerts.push(Alert {
+            id: format!("windows-host-event-{index}"),
+            title: event.action.clone(),
+            severity: severity.to_string(),
+            description: format!("{} was observed in {}.", event.action, event.source_file),
+            source_ip: event.source_ip.clone(),
+            username: Some(event.username.clone()),
+            actor: event.actor.clone(),
+            source_files: vec![event.source_file.clone()],
+            count: 1,
+            first_seen: event.timestamp.clone(),
+            last_seen: event.timestamp.clone(),
+            technique: technique.to_string(),
+            technique_name: technique_name.to_string(),
+        });
+    }
     alerts
 }
 
 fn detect_live_lab(events: &[AuthEvent]) -> Vec<Alert> {
+    let mut alerts = detect_global_live_lab(events);
+    alerts.extend(detect_lab_activity(events));
+    alerts.extend(detect_extended_live_lab(events));
     let mut by_source: BTreeMap<&str, Vec<&AuthEvent>> = BTreeMap::new();
     for event in events {
         if event.lab.is_some() && event.epoch.is_some() {
@@ -864,8 +1057,6 @@ fn detect_live_lab(events: &[AuthEvent]) -> Vec<Alert> {
                 .push(event);
         }
     }
-
-    let mut alerts = Vec::new();
     for (source, source_events) in by_source {
         if source == "Unknown" {
             continue;
@@ -1095,6 +1286,231 @@ fn detect_live_lab(events: &[AuthEvent]) -> Vec<Alert> {
             ));
         }
 
+        let mut latest_cookie_events: Option<Vec<&AuthEvent>> = None;
+        for anchor in http_events.iter().copied().filter(|event| {
+            event.lab.as_ref().is_some_and(|lab| {
+                lab.cookie_anomaly || lab.action.as_deref() == Some("session_cookie_tampering")
+            })
+        }) {
+            let Some(at_ms) = anchor.lab.as_ref().and_then(|lab| lab.at_ms) else {
+                continue;
+            };
+            let window: Vec<_> = http_events
+                .iter()
+                .copied()
+                .filter(|event| {
+                    event.lab.as_ref().is_some_and(|lab| {
+                        (lab.cookie_anomaly
+                            || lab.action.as_deref() == Some("session_cookie_tampering"))
+                            && lab
+                                .at_ms
+                                .is_some_and(|time| time <= at_ms && at_ms - time <= 300_000)
+                    })
+                })
+                .collect();
+            latest_cookie_events = Some(window);
+        }
+        let cookie_events = latest_cookie_events.unwrap_or_default();
+        if !cookie_events.is_empty() {
+            alerts.push(live_alert(
+                format!("live-cookie-tampering-{source}"),
+                "Possible session-cookie tampering",
+                "Medium",
+                format!(
+                    "{} request(s) carried an invalid session or unexpected privileged cookie; values were withheld",
+                    cookie_events.len()
+                ),
+                source,
+                None,
+                None,
+                &cookie_events,
+                cookie_events.len(),
+                "",
+                "Session-cookie anomaly",
+            ));
+        }
+
+        let mut latest_boundary: Option<Vec<&AuthEvent>> = None;
+        for anchor in http_events.iter().copied() {
+            let Some(at_ms) = anchor.lab.as_ref().and_then(|lab| lab.at_ms) else {
+                continue;
+            };
+            let window: Vec<_> = http_events
+                .iter()
+                .copied()
+                .filter(|event| {
+                    let Some(lab) = event.lab.as_ref() else {
+                        return false;
+                    };
+                    let role_attempt = lab.role_change_attempt
+                        || lab.action.as_deref() == Some("role_change_attempt");
+                    let denied_admin = lab.status == Some(403)
+                        && lab
+                            .detail
+                            .split_once(' ')
+                            .is_some_and(|(_, path)| path.starts_with("/admin"));
+                    (role_attempt || denied_admin)
+                        && lab
+                            .at_ms
+                            .is_some_and(|time| time <= at_ms && at_ms - time <= 60_000)
+                })
+                .collect();
+            let role_count = window
+                .iter()
+                .filter(|event| {
+                    event.lab.as_ref().is_some_and(|lab| {
+                        lab.role_change_attempt
+                            || lab.action.as_deref() == Some("role_change_attempt")
+                    })
+                })
+                .count();
+            let denied_paths: HashSet<_> = window
+                .iter()
+                .filter_map(|event| {
+                    let lab = event.lab.as_ref()?;
+                    (lab.status == Some(403))
+                        .then(|| {
+                            lab.detail
+                                .split_once(' ')
+                                .map(|(_, path)| path)
+                                .filter(|path| path.starts_with("/admin"))
+                        })
+                        .flatten()
+                })
+                .collect();
+            let denied_count = window
+                .iter()
+                .filter(|event| {
+                    event.lab.as_ref().is_some_and(|lab| {
+                        lab.status == Some(403)
+                            && lab
+                                .detail
+                                .split_once(' ')
+                                .is_some_and(|(_, path)| path.starts_with("/admin"))
+                    })
+                })
+                .count();
+            if role_count > 0 || denied_count >= 3 || denied_paths.len() >= 2 {
+                latest_boundary = Some(window);
+            }
+        }
+        let boundary_events = latest_boundary.unwrap_or_default();
+        let role_attempts = boundary_events
+            .iter()
+            .filter(|event| {
+                event.lab.as_ref().is_some_and(|lab| {
+                    lab.role_change_attempt || lab.action.as_deref() == Some("role_change_attempt")
+                })
+            })
+            .count();
+        let denied_paths: HashSet<_> = boundary_events
+            .iter()
+            .filter_map(|event| {
+                let lab = event.lab.as_ref()?;
+                (lab.status == Some(403))
+                    .then(|| lab.detail.split_once(' ').map(|(_, path)| path))
+                    .flatten()
+            })
+            .collect();
+        let denied_count = boundary_events
+            .iter()
+            .filter(|event| {
+                event.lab.as_ref().is_some_and(|lab| {
+                    lab.status == Some(403)
+                        && lab
+                            .detail
+                            .split_once(' ')
+                            .is_some_and(|(_, path)| path.starts_with("/admin"))
+                })
+            })
+            .count();
+        if role_attempts > 0 || denied_count >= 3 || denied_paths.len() >= 2 {
+            alerts.push(live_alert(
+                format!("live-privilege-boundary-{source}"),
+                "Denied privilege-boundary probe",
+                "Medium",
+                format!(
+                    "{role_attempts} privileged-role field attempt(s); {denied_count} denied admin route request(s) across {} path(s)",
+                    denied_paths.len()
+                ),
+                source,
+                None,
+                None,
+                &boundary_events,
+                boundary_events.len(),
+                "",
+                "Access-control activity",
+            ));
+        }
+
+        let mut account_events: BTreeMap<&str, Vec<&AuthEvent>> = BTreeMap::new();
+        for event in http_events.iter().copied().filter(|event| {
+            event.lab.as_ref().is_some_and(|lab| {
+                lab.actor_role.as_deref() == Some("customer")
+                    && lab.detail.starts_with("GET /accounts/")
+                    && account_id_from_detail(&lab.detail).is_some()
+            })
+        }) {
+            let actor = event
+                .lab
+                .as_ref()
+                .and_then(|lab| lab.actor.as_deref())
+                .unwrap_or("unknown");
+            account_events.entry(actor).or_default().push(event);
+        }
+        for (actor, actor_events) in account_events {
+            let mut latest: Option<(Vec<&AuthEvent>, Vec<u64>)> = None;
+            for anchor in actor_events.iter().copied() {
+                let Some(at_ms) = anchor.lab.as_ref().and_then(|lab| lab.at_ms) else {
+                    continue;
+                };
+                let window: Vec<_> = actor_events
+                    .iter()
+                    .copied()
+                    .filter(|event| {
+                        event
+                            .lab
+                            .as_ref()
+                            .and_then(|lab| lab.at_ms)
+                            .is_some_and(|time| time <= at_ms && at_ms - time <= 60_000)
+                    })
+                    .collect();
+                let mut ids: Vec<_> = window
+                    .iter()
+                    .filter_map(|event| account_id_from_detail(&event.lab.as_ref()?.detail))
+                    .collect();
+                ids.sort_unstable();
+                ids.dedup();
+                if ids.len() >= 3
+                    && ids
+                        .windows(3)
+                        .any(|ids| ids[1] == ids[0] + 1 && ids[2] == ids[1] + 1)
+                {
+                    latest = Some((window, ids));
+                }
+            }
+            if let Some((window, ids)) = latest {
+                let displayed: Vec<_> = ids.iter().map(u64::to_string).collect();
+                alerts.push(live_alert(
+                    format!("live-object-id-enum-{source}-{actor}"),
+                    "Possible object-ID enumeration",
+                    "Medium",
+                    format!(
+                        "Customer {actor} requested {} distinct sequential account IDs: {}",
+                        ids.len(),
+                        displayed.join(", ")
+                    ),
+                    source,
+                    None,
+                    Some(actor.to_string()),
+                    &window,
+                    ids.len(),
+                    "",
+                    "Object-ID Enumeration",
+                ));
+            }
+        }
+
         let mut login_failure_finding: Option<(i64, Vec<&AuthEvent>, &str)> = None;
         let mut login_followup: Option<(i64, Vec<&AuthEvent>, &str)> = None;
         for anchor in http_events.iter().copied().filter(|event| {
@@ -1222,6 +1638,1044 @@ fn detect_live_lab(events: &[AuthEvent]) -> Vec<Alert> {
         }
     }
     alerts
+}
+
+fn detect_lab_activity(events: &[AuthEvent]) -> Vec<Alert> {
+    let mut alerts = Vec::new();
+    let mut by_source_actor: BTreeMap<(&str, &str), Vec<&AuthEvent>> = BTreeMap::new();
+    let mut by_source: BTreeMap<&str, Vec<&AuthEvent>> = BTreeMap::new();
+    for event in events {
+        let Some(lab) = event.lab.as_ref() else {
+            continue;
+        };
+        if lab.kind != "http" && lab.kind != "host" && lab.kind != "network" && lab.kind != "dns" {
+            continue;
+        }
+        by_source
+            .entry(event.source_ip.as_str())
+            .or_default()
+            .push(event);
+        if let Some(actor) = lab.actor.as_deref() {
+            by_source_actor
+                .entry((event.source_ip.as_str(), actor))
+                .or_default()
+                .push(event);
+        }
+    }
+
+    for (source, source_events) in &by_source {
+        let latest_sql_time = source_events
+            .iter()
+            .filter_map(|event| {
+                let lab = event.lab.as_ref()?;
+                (lab.kind == "http" && lab.sql_injection_signal).then_some(lab.at_ms?)
+            })
+            .max();
+        let sql_events: Vec<_> = latest_sql_time
+            .map(|latest| {
+                source_events
+                    .iter()
+                    .copied()
+                    .filter(|event| {
+                        event.lab.as_ref().is_some_and(|lab| {
+                            lab.kind == "http"
+                                && lab.sql_injection_signal
+                                && lab
+                                    .at_ms
+                                    .is_some_and(|time| time <= latest && latest - time <= 600_000)
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !sql_events.is_empty() {
+            let count = sql_events.len();
+            alerts.push(live_alert(
+                format!("live-sqli-{source}"),
+                "Possible SQL injection probe",
+                if count >= 3 { "High" } else { "Medium" },
+                format!(
+                    "{count} form submission(s) matched SQL injection patterns; submitted values were withheld"
+                ),
+                source,
+                None,
+                None,
+                &sql_events,
+                count,
+                "T1190",
+                "Exploit Public-Facing Application",
+            ));
+        }
+
+        let mut host_by_action: BTreeMap<&str, Vec<&AuthEvent>> = BTreeMap::new();
+        for event in source_events.iter().copied() {
+            let Some(lab) = event.lab.as_ref() else {
+                continue;
+            };
+            if lab.kind == "host" {
+                if let Some(action) = lab.action.as_deref() {
+                    host_by_action.entry(action).or_default().push(event);
+                }
+            }
+        }
+        for (action, action_events) in host_by_action {
+            let Some(latest) = action_events
+                .iter()
+                .filter_map(|event| event.lab.as_ref()?.at_ms)
+                .max()
+            else {
+                continue;
+            };
+            let window: Vec<_> = action_events
+                .into_iter()
+                .filter(|event| {
+                    event.lab.as_ref().is_some_and(|lab| {
+                        lab.at_ms
+                            .is_some_and(|time| time <= latest && latest - time <= 600_000)
+                    })
+                })
+                .collect();
+            let (title, severity, default_technique, technique_name) = match action {
+                "atomic_test_execution" => (
+                    "Atomic Red Team test observed",
+                    "Info",
+                    "",
+                    "Atomic Red Team test",
+                ),
+                "powershell_defense_evasion" => (
+                    "Possible Defender configuration weakening",
+                    "High",
+                    "T1562.001",
+                    "Impair Defenses: Disable or Modify Tools",
+                ),
+                "powershell_log_clear" | "windows_log_cleared" => (
+                    "Windows event log clearing observed",
+                    "High",
+                    "T1685.005",
+                    "Clear Windows Event Logs",
+                ),
+                "windows_eventlog_disabled" => (
+                    "Windows Event Log configuration changed",
+                    "High",
+                    "T1685.001",
+                    "Disable or Modify Windows Event Log",
+                ),
+                "windows_account_created" => (
+                    "Windows account created",
+                    "Medium",
+                    "T1136.001",
+                    "Create Local Account",
+                ),
+                "windows_privileged_group_member_added" => (
+                    "Windows group membership changed",
+                    "High",
+                    "T1098.007",
+                    "Additional Local or Domain Groups",
+                ),
+                "windows_scheduled_task_created" => (
+                    "Windows scheduled task created",
+                    "Medium",
+                    "T1053.005",
+                    "Scheduled Task/Job: Scheduled Task",
+                ),
+                _ => (
+                    "Suspicious PowerShell behavior",
+                    "Medium",
+                    "T1059.001",
+                    "PowerShell",
+                ),
+            };
+            let technique = window
+                .iter()
+                .find_map(|event| event.lab.as_ref()?.target.as_deref())
+                .filter(|value| value.starts_with('T'))
+                .unwrap_or(default_technique);
+            let count = window.len();
+            let details = window
+                .iter()
+                .filter_map(|event| {
+                    event
+                        .lab
+                        .as_ref()?
+                        .detail
+                        .strip_prefix("Windows PowerShell signal: ")
+                })
+                .collect::<HashSet<_>>();
+            let summary = if details.is_empty() {
+                format!(
+                    "{count} Windows host event signal(s) observed; command and event message contents were withheld"
+                )
+            } else {
+                format!(
+                    "{count} Windows host event signal(s) observed ({}); command and event message contents were withheld",
+                    details.into_iter().collect::<Vec<_>>().join(", ")
+                )
+            };
+            alerts.push(live_alert(
+                format!("live-host-{source}-{action}"),
+                title,
+                severity,
+                summary,
+                source,
+                None,
+                None,
+                &window,
+                count,
+                technique,
+                technique_name,
+            ));
+        }
+    }
+
+    for ((source, actor), actor_events) in by_source_actor {
+        let mut latest_transfer: Option<(Vec<&AuthEvent>, u64, usize, usize)> = None;
+        for anchor in actor_events.iter().copied().filter(|event| {
+            event
+                .lab
+                .as_ref()
+                .is_some_and(|lab| lab.action.as_deref() == Some("money_transfer"))
+        }) {
+            let Some(at_ms) = anchor.lab.as_ref().and_then(|lab| lab.at_ms) else {
+                continue;
+            };
+            let window: Vec<_> = actor_events
+                .iter()
+                .copied()
+                .filter(|event| {
+                    let Some(lab) = event.lab.as_ref() else {
+                        return false;
+                    };
+                    lab.action.as_deref() == Some("money_transfer")
+                        && lab
+                            .at_ms
+                            .is_some_and(|time| time <= at_ms && at_ms - time <= 600_000)
+                })
+                .collect();
+            let amount_minor = window
+                .iter()
+                .filter_map(|event| event.lab.as_ref()?.amount_minor)
+                .fold(0_u64, u64::saturating_add);
+            let amount_count = window
+                .iter()
+                .filter(|event| {
+                    event
+                        .lab
+                        .as_ref()
+                        .is_some_and(|lab| lab.amount_minor.is_some())
+                })
+                .count();
+            let recipients: HashSet<_> = window
+                .iter()
+                .filter_map(|event| event.lab.as_ref()?.target.as_deref())
+                .collect();
+            if window.len() >= 3 || amount_minor >= 500_000 || recipients.len() >= 3 {
+                latest_transfer = Some((window, amount_minor, recipients.len(), amount_count));
+            }
+        }
+        if let Some((window, amount_minor, recipient_count, amount_count)) = latest_transfer {
+            let count = window.len();
+            let amount_evidence = if amount_count == count {
+                format!(
+                    "totaling PHP {}.{:02}",
+                    amount_minor / 100,
+                    amount_minor % 100
+                )
+            } else if amount_count == 0 {
+                format!("amount unavailable for {count} transfer(s)")
+            } else {
+                format!(
+                    "known amount PHP {}.{:02} across {amount_count} transfer(s); amount unavailable for {}",
+                    amount_minor / 100,
+                    amount_minor % 100,
+                    count - amount_count
+                )
+            };
+            alerts.push(live_alert(
+                format!("live-transfers-{source}-{actor}"),
+                "Unusual transfer activity",
+                if count >= 5 || amount_minor >= 1_000_000 || recipient_count >= 4 { "High" } else { "Medium" },
+                format!("{count} successful transfer(s) {amount_evidence} to {recipient_count} recipient(s) within 10 minutes"),
+                source,
+                None,
+                Some(actor.to_string()),
+                &window,
+                count,
+                "",
+                "Synthetic banking activity",
+            ));
+        }
+
+        let mut latest_rejected: Option<Vec<&AuthEvent>> = None;
+        for anchor in actor_events.iter().copied().filter(|event| {
+            event
+                .lab
+                .as_ref()
+                .is_some_and(|lab| lab.action.as_deref() == Some("transfer_rejected"))
+        }) {
+            let Some(at_ms) = anchor.lab.as_ref().and_then(|lab| lab.at_ms) else {
+                continue;
+            };
+            let window: Vec<_> = actor_events
+                .iter()
+                .copied()
+                .filter(|event| {
+                    let Some(lab) = event.lab.as_ref() else {
+                        return false;
+                    };
+                    lab.action.as_deref() == Some("transfer_rejected")
+                        && lab
+                            .at_ms
+                            .is_some_and(|time| time <= at_ms && at_ms - time <= 600_000)
+                })
+                .collect();
+            if window.len() >= 3 {
+                latest_rejected = Some(window);
+            }
+        }
+        if let Some(window) = latest_rejected {
+            let count = window.len();
+            alerts.push(live_alert(
+                format!("live-transfer-rejected-{source}-{actor}"),
+                "Repeated rejected transfer attempts",
+                "Medium",
+                format!("{count} transfer attempts were rejected for {actor} within 10 minutes"),
+                source,
+                None,
+                Some(actor.to_string()),
+                &window,
+                count,
+                "",
+                "Synthetic banking activity",
+            ));
+        }
+
+        let export_events: Vec<_> = actor_events
+            .iter()
+            .copied()
+            .filter(|event| {
+                event
+                    .lab
+                    .as_ref()
+                    .is_some_and(|lab| lab.action.as_deref() == Some("admin_export"))
+            })
+            .collect();
+        let mut latest_export_window: Option<(Vec<&AuthEvent>, u32, usize)> = None;
+        for anchor in export_events.iter().copied() {
+            let Some(at_ms) = anchor.lab.as_ref().and_then(|lab| lab.at_ms) else {
+                continue;
+            };
+            let window: Vec<_> = export_events
+                .iter()
+                .copied()
+                .filter(|event| {
+                    event
+                        .lab
+                        .as_ref()
+                        .and_then(|lab| lab.at_ms)
+                        .is_some_and(|time| time <= at_ms && at_ms - time <= 600_000)
+                })
+                .collect();
+            let rows = window
+                .iter()
+                .filter_map(|event| event.lab.as_ref()?.record_count)
+                .fold(0_u32, u32::saturating_add);
+            let known_count = window
+                .iter()
+                .filter(|event| {
+                    event
+                        .lab
+                        .as_ref()
+                        .is_some_and(|lab| lab.record_count.is_some())
+                })
+                .count();
+            if window.len() >= 2 || rows >= 50 {
+                latest_export_window = Some((window, rows, known_count));
+            }
+        }
+        if let Some((exports, total_rows, known_export_count)) = latest_export_window {
+            let count = exports.len();
+            let row_evidence = if known_export_count == count {
+                format!("{total_rows} account row(s)")
+            } else if known_export_count == 0 {
+                format!("row count unavailable for {count} export(s)")
+            } else {
+                format!(
+                    "{total_rows} known account row(s); row count unavailable for {} export(s)",
+                    count - known_export_count
+                )
+            };
+            alerts.push(live_alert(
+                format!("live-admin-export-{source}-{actor}"),
+                "Repeated or bulk account export",
+                if count >= 3 || total_rows >= 100 {
+                    "High"
+                } else {
+                    "Medium"
+                },
+                format!("{count} successful account export(s), {row_evidence}"),
+                source,
+                None,
+                Some(actor.to_string()),
+                &exports,
+                count,
+                "T1213",
+                "Data from Information Repositories",
+            ));
+        }
+
+        let denied_export_events: Vec<_> = actor_events
+            .iter()
+            .copied()
+            .filter(|event| {
+                event.lab.as_ref().is_some_and(|lab| {
+                    lab.status == Some(403) && lab.detail == "POST /admin/export"
+                })
+            })
+            .collect();
+        let mut latest_denied: Option<Vec<&AuthEvent>> = None;
+        for anchor in denied_export_events.iter().copied() {
+            let Some(at_ms) = anchor.lab.as_ref().and_then(|lab| lab.at_ms) else {
+                continue;
+            };
+            let window: Vec<_> = denied_export_events
+                .iter()
+                .copied()
+                .filter(|event| {
+                    event
+                        .lab
+                        .as_ref()
+                        .and_then(|lab| lab.at_ms)
+                        .is_some_and(|time| time <= at_ms && at_ms - time <= 600_000)
+                })
+                .collect();
+            latest_denied = Some(window);
+        }
+        let denied_exports = latest_denied.unwrap_or_default();
+        if !denied_exports.is_empty() {
+            let count = denied_exports.len();
+            alerts.push(live_alert(
+                format!("live-admin-export-denied-{source}-{actor}"),
+                "Admin export access denied",
+                "Medium",
+                format!("{count} denied attempt(s) to export account data by {actor}"),
+                source,
+                None,
+                Some(actor.to_string()),
+                &denied_exports,
+                count,
+                "T1213",
+                "Data from Information Repositories",
+            ));
+        }
+    }
+    alerts
+}
+
+fn live_entropy(value: &str) -> f64 {
+    let mut counts = [0usize; 256];
+    for byte in value.bytes() {
+        counts[byte as usize] += 1;
+    }
+    let length = value.len() as f64;
+    counts
+        .iter()
+        .filter(|count| **count > 0)
+        .map(|count| {
+            let probability = *count as f64 / length;
+            -probability * probability.log2()
+        })
+        .sum()
+}
+
+fn detect_extended_live_lab(events: &[AuthEvent]) -> Vec<Alert> {
+    let mut alerts = Vec::new();
+    let mut by_source: BTreeMap<&str, Vec<&AuthEvent>> = BTreeMap::new();
+    for event in events {
+        if event.lab.as_ref().is_some_and(|lab| {
+            matches!(lab.kind.as_str(), "http" | "network" | "dns") && lab.at_ms.is_some()
+        }) {
+            by_source
+                .entry(event.source_ip.as_str())
+                .or_default()
+                .push(event);
+        }
+    }
+
+    for (source, source_events) in by_source {
+        let Some(latest_ms) = source_events
+            .iter()
+            .filter_map(|event| event.lab.as_ref()?.at_ms)
+            .max()
+        else {
+            continue;
+        };
+        let latest_pair_session = source_events
+            .iter()
+            .filter(|event| {
+                event.lab.as_ref().is_some_and(|lab| {
+                    lab.kind == "http"
+                        && lab.action.as_deref() == Some("login_failed")
+                        && lab.credential_pair_ref.is_some()
+                })
+            })
+            .max_by_key(|event| event.lab.as_ref().and_then(|lab| lab.at_ms))
+            .and_then(|event| event.lab.as_ref())
+            .and_then(|lab| lab.sensor_session_id.as_deref());
+        let failures: Vec<_> = source_events
+            .iter()
+            .copied()
+            .filter(|event| {
+                let Some(lab) = event.lab.as_ref() else {
+                    return false;
+                };
+                lab.kind == "http"
+                    && lab.action.as_deref() == Some("login_failed")
+                    && lab.credential_pair_ref.is_some()
+                    && lab.sensor_session_id.as_deref() == latest_pair_session
+                    && lab
+                        .at_ms
+                        .is_some_and(|at| at <= latest_ms && latest_ms - at <= 600_000)
+            })
+            .collect();
+        let pair_refs: HashSet<_> = failures
+            .iter()
+            .filter_map(|event| event.lab.as_ref()?.credential_pair_ref.as_deref())
+            .collect();
+        let usernames: HashSet<_> = failures
+            .iter()
+            .filter_map(|event| event.lab.as_ref()?.actor.as_deref())
+            .collect();
+        if pair_refs.len() >= 8 && usernames.len() >= 5 {
+            alerts.push(live_alert(
+                format!("live-credential-stuffing-{source}"),
+                "Possible credential stuffing",
+                if pair_refs.len() >= 20 { "High" } else { "Medium" },
+                format!("{} distinct failed credential-pair fingerprints across {} account names from one source within 10 minutes; passwords and password hashes were not recorded", pair_refs.len(), usernames.len()),
+                source,
+                None,
+                None,
+                &failures,
+                pair_refs.len(),
+                "T1110.004",
+                "Credential Stuffing",
+            ));
+        }
+
+        let risky: Vec<_> = source_events
+            .iter()
+            .copied()
+            .filter(|event| {
+                event.lab.as_ref().is_some_and(|lab| {
+                    matches!(
+                        lab.action.as_deref(),
+                        Some("money_transfer" | "cross_account_read" | "admin_export")
+                    )
+                })
+            })
+            .collect();
+        for action_event in risky {
+            let Some(action) = action_event.lab.as_ref() else {
+                continue;
+            };
+            let (Some(actor), Some(session_ref), Some(action_ms)) = (
+                action.actor.as_deref(),
+                action.session_ref.as_deref(),
+                action.at_ms,
+            ) else {
+                continue;
+            };
+            let success = source_events.iter().copied().find(|event| {
+                event.lab.as_ref().is_some_and(|lab| {
+                    lab.action.as_deref() == Some("login_success")
+                        && lab.actor.as_deref() == Some(actor)
+                        && lab.session_ref.as_deref() == Some(session_ref)
+                        && lab
+                            .at_ms
+                            .is_some_and(|at| at <= action_ms && action_ms - at <= 600_000)
+                })
+            });
+            let Some(success) = success else {
+                continue;
+            };
+            let Some(success_ms) = success.lab.as_ref().and_then(|lab| lab.at_ms) else {
+                continue;
+            };
+            let related_failures: Vec<_> = source_events
+                .iter()
+                .copied()
+                .filter(|event| {
+                    event.lab.as_ref().is_some_and(|lab| {
+                        lab.action.as_deref() == Some("login_failed")
+                            && lab.actor.as_deref() == Some(actor)
+                            && lab
+                                .at_ms
+                                .is_some_and(|at| at <= success_ms && success_ms - at <= 600_000)
+                    })
+                })
+                .collect();
+            if related_failures.len() < 3 {
+                continue;
+            }
+            let action_name = match action.action.as_deref() {
+                Some("money_transfer") => "a money transfer",
+                Some("cross_account_read") => "a cross-account read",
+                _ => "an account export",
+            };
+            let mut evidence_events = related_failures.clone();
+            evidence_events.push(success);
+            evidence_events.push(action_event);
+            evidence_events.sort_by_key(|event| event.lab.as_ref().and_then(|lab| lab.at_ms));
+            alerts.push(live_alert(
+                format!("live-risky-action-{session_ref}"),
+                "Risky action after suspicious sign-in",
+                "High",
+                format!("{} failed sign-in(s) for {actor} preceded a successful sign-in; the same session then performed {action_name}", related_failures.len()),
+                source,
+                None,
+                Some(actor.to_string()),
+                &evidence_events,
+                related_failures.len() + 2,
+                "T1078",
+                "Valid Accounts",
+            ));
+            if action.action.as_deref() == Some("money_transfer") {
+                let recipient = action.target.as_deref().unwrap_or("unknown");
+                let new_recipient = !source_events.iter().any(|event| {
+                    event.lab.as_ref().is_some_and(|lab| {
+                        lab.action.as_deref() == Some("money_transfer")
+                            && lab.actor.as_deref() == Some(actor)
+                            && lab.target.as_deref() == Some(recipient)
+                            && lab.at_ms.is_some_and(|at| at < action_ms)
+                    })
+                });
+                let high_value = action.amount_minor.is_some_and(|amount| amount >= 500_000);
+                if high_value || (new_recipient && related_failures.len() >= 5) {
+                    alerts.push(live_alert(
+                        format!("live-financial-theft-{session_ref}"),
+                        "Possible financial theft activity",
+                        "High",
+                        format!("A transfer to {recipient} followed {} failed sign-ins and a successful sign-in in the same session; this is an investigation signal, not proof of theft", related_failures.len()),
+                        source,
+                        None,
+                        Some(actor.to_string()),
+                        &evidence_events,
+                        related_failures.len() + 2,
+                        "T1657",
+                        "Financial Theft",
+                    ));
+                }
+            }
+        }
+
+        let http: Vec<_> = source_events
+            .iter()
+            .copied()
+            .filter(|event| {
+                event.lab.as_ref().is_some_and(|lab| {
+                    lab.kind == "http"
+                        && lab
+                            .at_ms
+                            .is_some_and(|at| latest_ms.saturating_sub(at) <= 10_000)
+                })
+            })
+            .collect();
+        if http.len() >= 30 {
+            let errors = http
+                .iter()
+                .filter(|event| {
+                    event
+                        .lab
+                        .as_ref()
+                        .is_some_and(|lab| lab.status.is_some_and(|status| status >= 500))
+                })
+                .count();
+            let mut latency: Vec<_> = http
+                .iter()
+                .filter_map(|event| event.lab.as_ref()?.request_duration_ms)
+                .collect();
+            latency.sort_unstable();
+            let p95 = latency
+                .get((latency.len().saturating_mul(95).saturating_add(99) / 100).saturating_sub(1))
+                .copied()
+                .unwrap_or_default();
+            if errors >= 5 || p95 >= 1_000 {
+                alerts.push(live_alert(
+                    format!("live-application-exhaustion-{source}"),
+                    "Possible application exhaustion with service impact",
+                    if errors >= 10 || p95 >= 3_000 { "High" } else { "Medium" },
+                    format!("{} HTTP requests in 10 seconds with {errors} server errors and p95 response time {p95} ms", http.len()),
+                    source,
+                    None,
+                    None,
+                    &http,
+                    http.len(),
+                    "T1499.003",
+                    "Application Exhaustion Flood",
+                ));
+            }
+        }
+
+        let network: Vec<_> = source_events
+            .iter()
+            .copied()
+            .filter(|event| {
+                event.lab.as_ref().is_some_and(|lab| {
+                    lab.kind == "network"
+                        && lab
+                            .at_ms
+                            .is_some_and(|at| latest_ms.saturating_sub(at) <= 30_000)
+                })
+            })
+            .collect();
+        let ports: HashSet<_> = network
+            .iter()
+            .filter_map(|event| event.lab.as_ref()?.port.filter(|port| *port > 0))
+            .collect();
+        let destinations: HashSet<_> = network
+            .iter()
+            .filter_map(|event| event.lab.as_ref()?.destination_ip.as_deref())
+            .collect();
+        if ports.len() >= 10 || destinations.len() >= 5 {
+            alerts.push(live_alert(
+                format!("live-network-scan-{source}"),
+                "Possible network service discovery",
+                "Medium",
+                format!("{} distinct destination ports across {} destination hosts from this source in 30 seconds", ports.len(), destinations.len()),
+                source,
+                None,
+                None,
+                &network,
+                network.len(),
+                "T1046",
+                "Network Service Discovery",
+            ));
+        }
+
+        let dns: Vec<_> = source_events
+            .iter()
+            .copied()
+            .filter(|event| {
+                event.lab.as_ref().is_some_and(|lab| {
+                    lab.kind == "dns"
+                        && lab
+                            .at_ms
+                            .is_some_and(|at| latest_ms.saturating_sub(at) <= 300_000)
+                })
+            })
+            .collect();
+        let unusual_types = dns
+            .iter()
+            .filter(|event| {
+                event
+                    .lab
+                    .as_ref()
+                    .is_some_and(|lab| matches!(lab.dns_type.as_deref(), Some("TXT" | "NULL")))
+            })
+            .count();
+        let high_entropy = dns.iter().any(|event| {
+            event.lab.as_ref().is_some_and(|lab| {
+                lab.dns_query.as_deref().is_some_and(|query| {
+                    query
+                        .trim_end_matches('.')
+                        .split('.')
+                        .any(|label| label.len() >= 18 && live_entropy(label) >= 3.6)
+                })
+            })
+        });
+        if high_entropy || unusual_types >= 5 {
+            alerts.push(live_alert(
+                format!("live-dns-unusual-{source}"),
+                "Unusual DNS query pattern",
+                "Medium",
+                format!(
+                    "{} DNS request(s) in 5 minutes; {unusual_types} used TXT or NULL records{}",
+                    dns.len(),
+                    if high_entropy {
+                        "; at least one subdomain label had high entropy"
+                    } else {
+                        ""
+                    }
+                ),
+                source,
+                None,
+                None,
+                &dns,
+                dns.len(),
+                "T1071.004",
+                "Application Layer Protocol: DNS",
+            ));
+        }
+        let mut by_name: BTreeMap<&str, Vec<&AuthEvent>> = BTreeMap::new();
+        for event in &dns {
+            if let Some(name) = event.lab.as_ref().and_then(|lab| lab.dns_query.as_deref()) {
+                by_name.entry(name).or_default().push(*event);
+            }
+        }
+        for (name, named_events) in by_name {
+            if named_events.len() < 6 {
+                continue;
+            }
+            let times: Vec<_> = named_events
+                .iter()
+                .filter_map(|event| event.lab.as_ref()?.at_ms)
+                .collect();
+            let intervals: Vec<_> = times
+                .windows(2)
+                .map(|pair| pair[1].saturating_sub(pair[0]))
+                .collect();
+            let regular = intervals
+                .iter()
+                .filter(|interval| **interval >= 2_000 && **interval <= 120_000)
+                .count();
+            if regular >= 5 && regular * 4 >= intervals.len() * 3 {
+                alerts.push(live_alert(
+                    format!("live-dns-beacon-{source}-{name}"),
+                    "Possible periodic DNS beaconing",
+                    "Medium",
+                    format!("{} requests for the same DNS name showed repeated 2–120 second intervals in 5 minutes", times.len()),
+                    source,
+                    None,
+                    None,
+                    &named_events,
+                    times.len(),
+                    "T1071.004",
+                    "Application Layer Protocol: DNS",
+                ));
+            }
+        }
+
+        let alternative: Vec<_> = network
+            .iter()
+            .copied()
+            .filter(|event| {
+                event.lab.as_ref().is_some_and(|lab| {
+                    lab.direction.as_deref() == Some("outbound")
+                        && matches!(lab.protocol.as_deref(), Some("UDP" | "ICMP"))
+                })
+            })
+            .collect();
+        let sent: u64 = alternative
+            .iter()
+            .filter_map(|event| event.lab.as_ref()?.bytes_sent)
+            .fold(0, u64::saturating_add);
+        if sent >= 1_048_576 {
+            alerts.push(live_alert(
+                format!("live-alternate-protocol-volume-{source}"),
+                "Possible high-volume transfer over an alternate protocol",
+                "Medium",
+                format!("{} outbound UDP/ICMP flow(s) reported {sent} bytes in the retained window; metadata alone does not prove exfiltration", alternative.len()),
+                source,
+                None,
+                None,
+                &alternative,
+                alternative.len(),
+                "T1048",
+                "Exfiltration Over Alternative Protocol",
+            ));
+        }
+    }
+    alerts
+}
+
+fn detect_global_live_lab(events: &[AuthEvent]) -> Vec<Alert> {
+    let mut alerts = Vec::new();
+    let live_events: Vec<_> = events
+        .iter()
+        .filter(|event| event.lab.is_some() && event.epoch.is_some())
+        .collect();
+
+    let mut by_session: BTreeMap<(Option<&str>, &str), Vec<&AuthEvent>> = BTreeMap::new();
+    for event in &live_events {
+        let Some(lab) = event.lab.as_ref() else {
+            continue;
+        };
+        if let Some(session_ref) = lab.session_ref.as_deref() {
+            by_session
+                .entry((lab.monitor_session_id.as_deref(), session_ref))
+                .or_default()
+                .push(event);
+        }
+    }
+    for ((_, session_ref), session_events) in by_session {
+        let mut latest: Option<Vec<&AuthEvent>> = None;
+        for anchor in session_events.iter().copied() {
+            let Some(at_ms) = anchor.lab.as_ref().and_then(|lab| lab.at_ms) else {
+                continue;
+            };
+            let window: Vec<_> = session_events
+                .iter()
+                .copied()
+                .filter(|event| {
+                    event
+                        .lab
+                        .as_ref()
+                        .and_then(|lab| lab.at_ms)
+                        .is_some_and(|time| time <= at_ms && at_ms - time <= 300_000)
+                })
+                .collect();
+            let sources: HashSet<_> = window
+                .iter()
+                .map(|event| event.source_ip.as_str())
+                .collect();
+            let agents: HashSet<_> = window
+                .iter()
+                .filter_map(|event| {
+                    event
+                        .lab
+                        .as_ref()?
+                        .user_agent
+                        .as_deref()
+                        .filter(|agent| !agent.is_empty())
+                })
+                .collect();
+            if sources.len() >= 2 || agents.len() >= 2 {
+                latest = Some(window);
+            }
+        }
+        if let Some(window) = latest {
+            let source = window
+                .last()
+                .map_or("Unknown", |event| event.source_ip.as_str());
+            let actors: HashSet<_> = window
+                .iter()
+                .filter_map(|event| event.lab.as_ref()?.actor.as_deref())
+                .collect();
+            let sources: HashSet<_> = window
+                .iter()
+                .map(|event| event.source_ip.as_str())
+                .collect();
+            let agents: HashSet<_> = window
+                .iter()
+                .filter_map(|event| {
+                    event
+                        .lab
+                        .as_ref()?
+                        .user_agent
+                        .as_deref()
+                        .filter(|agent| !agent.is_empty())
+                })
+                .collect();
+            alerts.push(live_alert(
+                format!("live-session-context-{source}-{}", session_ref.chars().take(8).collect::<String>()),
+                "Possible session context anomaly",
+                "Medium",
+                format!(
+                    "The same keyed session fingerprint for {} appeared from {} source addresses and {} user-agent values within 5 minutes; this indicates context change, not proof of cookie theft",
+                    actors.into_iter().next().unwrap_or("unknown"), sources.len(), agents.len()
+                ),
+                source,
+                None,
+                None,
+                &window,
+                window.len(),
+                "T1550.004",
+                "Web Session Cookie Use",
+            ));
+        }
+    }
+
+    let mut by_capture: BTreeMap<&str, Vec<&AuthEvent>> = BTreeMap::new();
+    for event in &live_events {
+        if let Some(session) = event
+            .lab
+            .as_ref()
+            .and_then(|lab| lab.monitor_session_id.as_deref())
+        {
+            by_capture.entry(session).or_default().push(event);
+        }
+    }
+    for (session, capture_events) in by_capture {
+        let retention = capture_events
+            .iter()
+            .filter_map(|event| event.lab.as_ref()?.events_outside_retention)
+            .max()
+            .unwrap_or(0);
+        let reported_sensor_gaps = capture_events
+            .iter()
+            .filter_map(|event| event.lab.as_ref()?.sensor_sequence_gaps)
+            .max()
+            .unwrap_or(0);
+        let server_now = capture_events
+            .iter()
+            .filter_map(|event| event.lab.as_ref()?.server_time_ms)
+            .max()
+            .unwrap_or(0);
+        let mut sensor_sequences: BTreeMap<&str, Vec<(u64, u64)>> = BTreeMap::new();
+        for event in &capture_events {
+            if let Some(lab) = event.lab.as_ref() {
+                if let (Some(sensor), Some(sequence), Some(received_at)) = (
+                    lab.sensor_session_id.as_deref(),
+                    lab.sensor_sequence,
+                    lab.received_at_ms,
+                ) {
+                    sensor_sequences
+                        .entry(sensor)
+                        .or_default()
+                        .push((sequence, received_at));
+                }
+            }
+        }
+        let computed_sensor_gaps: u64 = sensor_sequences
+            .values_mut()
+            .map(|sequences| {
+                sequences.sort_unstable_by_key(|(sequence, _)| *sequence);
+                sequences
+                    .windows(2)
+                    .filter_map(|pair| {
+                        let missing = pair[1].0.saturating_sub(pair[0].0).saturating_sub(1);
+                        (missing > 0 && server_now.saturating_sub(pair[1].1) >= 5_000)
+                            .then_some(missing)
+                    })
+                    .sum::<u64>()
+            })
+            .sum();
+        let mut monitor_sequences: Vec<_> = capture_events
+            .iter()
+            .filter_map(|event| event.lab.as_ref()?.sequence)
+            .collect();
+        monitor_sequences.sort_unstable();
+        monitor_sequences.dedup();
+        let monitor_gaps: u64 = monitor_sequences
+            .windows(2)
+            .map(|pair| pair[1].saturating_sub(pair[0]).saturating_sub(1))
+            .sum();
+        let gaps = reported_sensor_gaps
+            .max(computed_sensor_gaps)
+            .max(monitor_gaps);
+        if retention == 0 && gaps == 0 {
+            continue;
+        }
+        let representative: Vec<_> = capture_events.iter().copied().take(100).collect();
+        let source = representative
+            .last()
+            .map_or("Unknown", |event| event.source_ip.as_str());
+        alerts.push(live_alert(
+            format!("live-capture-integrity-{session}"),
+            "Capture health and retention",
+            if gaps > 0 { "Medium" } else { "Info" },
+            format!(
+                "Capture session {} reports {gaps} missing sensor or monitor sequence(s); {} older event(s) have rolled out of the latest 1,500-event live window. A new capture session after restart is expected and is not treated as tampering.",
+                session.chars().take(12).collect::<String>(), retention
+            ),
+            source,
+            None,
+            None,
+            &representative,
+            (gaps + retention).min(usize::MAX as u64) as usize,
+            "",
+            "Capture integrity and retention",
+        ));
+    }
+    alerts
+}
+
+fn account_id_from_detail(detail: &str) -> Option<u64> {
+    let (_, path) = detail.split_once(' ')?;
+    let id = path.strip_prefix("/accounts/")?.split('/').next()?;
+    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    id.parse().ok()
 }
 
 fn probe_paths(events: &[&AuthEvent]) -> HashSet<String> {

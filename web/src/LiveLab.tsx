@@ -1,11 +1,16 @@
 import { useEffect, useRef, useState } from 'react'
 import { activityBuckets } from './liveActivity.ts'
+import ArchiveSearch from './ArchiveSearch.tsx'
+import DetectionCoverage from './DetectionCoverage.tsx'
+import FindingTriage from './FindingTriage.tsx'
+import Investigations from './Investigations.tsx'
+import Reports from './Reports.tsx'
 import './LiveLab.css'
 
 type LiveEvent = {
   atMs: number
   source: string
-  kind: 'connection' | 'http' | 'icmp'
+  kind: 'connection' | 'http' | 'icmp' | 'host' | 'network' | 'dns'
   detail: string
   port: number
   status: number | null
@@ -16,6 +21,34 @@ type LiveEvent = {
   reason?: string
   userAgent?: string
   sourceSensor?: string
+  sequence?: number
+  monitorSessionId?: string
+  receivedAtMs?: number
+  serverTimeMs?: number
+  sessionRef?: string
+  actorRole?: string
+  sensorSessionId?: string
+  sensorSequence?: number
+  hostEventId?: number
+  hostRecordId?: number
+  hostChannel?: string
+  amountMinor?: number
+  recordCount?: number
+  credentialPairRef?: string
+  requestDurationMs?: number
+  destinationIp?: string
+  sourcePort?: number
+  protocol?: string
+  direction?: string
+  dnsQuery?: string
+  dnsType?: string
+  bytesSent?: number
+  bytesReceived?: number
+  sqlInjectionSignal?: boolean
+  cookieAnomaly?: boolean
+  roleChangeAttempt?: boolean
+  eventsOutsideRetention?: number
+  sensorSequenceGaps?: number
 }
 
 type Finding = {
@@ -28,6 +61,12 @@ type Finding = {
   lastMs: number
   count: number
   eventIds: number[]
+  technique?: string
+  techniqueName?: string
+  triageStatus?: string
+  assignee?: string
+  analystNote?: string
+  triageUpdatedMs?: number
 }
 
 type Snapshot = {
@@ -35,36 +74,74 @@ type Snapshot = {
   findings: Finding[]
   totalEvents: number
   targetUrl: string
+  sessionId?: string
+  startedMs?: number
+  serverTimeMs?: number
+  firstSequence?: number | null
+  lastSequence?: number | null
+  eventsOutsideRetention?: number
+  persistenceEnabled?: boolean
+  sensorSequenceGaps?: number
+  archivedEvents?: number
+  archivedFindingUpdates?: number
+  archiveFirstSequence?: number | null
+  archiveErrors?: number
+  analysisWindowEvents?: number
 }
+
+type EventPage = { events: LiveEvent[]; hasMore: boolean }
 
 type Detail = { type: 'event'; value: LiveEvent } | { type: 'finding'; value: Finding }
 
 const timeFormat = new Intl.DateTimeFormat('en', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
 const shortTimeFormat = new Intl.DateTimeFormat('en', { hour: '2-digit', minute: '2-digit' })
 const formatTime = (value: number) => timeFormat.format(value)
+const formatMoney = (minor: number) => new Intl.NumberFormat('en-PH', { style: 'currency', currency: 'PHP' }).format(minor / 100)
+const triageLabel = (status = 'new') => status === 'false_positive' ? 'False positive' : status.charAt(0).toUpperCase() + status.slice(1)
 const actionLabels: Record<string, string> = {
   login_page_view: 'Sign-in page viewed', login_failed: 'Failed sign-in', login_success: 'Successful sign-in',
+  csrf_validation_failed: 'CSRF token validation failed',
+  session_cookie_tampering: 'Possible session-cookie tampering', role_change_attempt: 'Privileged-role field attempt',
   authentication_required: 'Sign-in required', account_overview_redirect: 'Account overview opened',
   account_lookup_failed: 'Account lookup failed', statement_view: 'Statement viewed',
   cross_account_read: 'Cross-account statement read', admin_dashboard_view: 'Admin workspace viewed',
   authorization_denied: 'Access denied', page_not_found: 'Unknown page requested',
-  admin_export: 'Customer accounts exported', logout: 'Signed out',
+  admin_export: 'Customer accounts exported', money_transfer: 'Money transfer posted',
+  transfer_rejected: 'Money transfer rejected', logout: 'Signed out',
   unsupported_method: 'Unsupported method rejected', invalid_request: 'Invalid request rejected',
+  proxy_upstream_failure: 'Bank backend failed to respond',
+  proxy_request_rejected: 'Request rejected at VMnet8 proxy',
+  proxy_slow_response: 'Slow proxied HTTP transaction',
   icmp_echo_request_blocked: 'Blocked ICMP echo request', icmp_echo_reply_blocked: 'Blocked ICMP echo reply',
   icmp_echo_request_allowed: 'Allowed ICMP echo request', icmp_echo_reply_allowed: 'Allowed ICMP echo reply',
+  atomic_test_execution: 'Atomic Red Team test observed',
+  powershell_encoded_command: 'Encoded PowerShell command pattern',
+  powershell_download_cradle: 'PowerShell download cradle pattern',
+  powershell_defense_evasion: 'PowerShell Defender preference change',
+  powershell_log_clear: 'PowerShell event-log clearing pattern',
+  windows_account_created: 'Windows account created',
+  windows_privileged_group_member_added: 'Windows group membership changed',
+  windows_scheduled_task_created: 'Windows scheduled task created',
+  windows_log_cleared: 'Windows security log cleared',
+  windows_eventlog_disabled: 'Windows Event Log configuration changed',
+  network_flow: 'Network flow observed',
+  dns_query: 'DNS query observed',
   icmp_destination_unreachable_allowed: 'Allowed ICMP destination unreachable',
   icmp_time_exceeded_allowed: 'Allowed ICMP time exceeded', icmp_packet_allowed: 'Allowed ICMP packet',
   icmp_destination_unreachable_blocked: 'Blocked ICMP destination unreachable',
   icmp_time_exceeded_blocked: 'Blocked ICMP time exceeded', icmp_packet_blocked: 'Blocked ICMP packet',
 }
 const activityLabel = (event: LiveEvent) => event.action ? actionLabels[event.action] ?? event.action : event.detail
-const resultLabel = (event: LiveEvent) => event.outcome ? event.outcome + (event.status ? ' · ' + event.status : '') : event.status ?? 'Accepted'
+const resultLabel = (event: LiveEvent) => event.action === 'login_page_view'
+  ? 'Page loaded' + (event.status ? ' · ' + event.status : '')
+  : event.outcome ? event.outcome + (event.status ? ' · ' + event.status : '') : event.status ?? 'Accepted'
 const searchFields: Record<string, (event: LiveEvent) => string> = {
   source: event => event.source, actor: event => event.actor ?? '', action: event => event.action ?? '',
   target: event => event.target ?? '', status: event => String(event.status ?? ''),
   outcome: event => event.outcome ?? '', reason: event => event.reason ?? '',
   sensor: event => event.sourceSensor ?? '',
-  protocol: event => event.kind === 'connection' ? 'tcp' : event.kind,
+  protocol: event => event.protocol ?? (event.kind === 'connection' ? 'tcp' : event.kind),
+  destination: event => event.destinationIp ?? '',
 }
 function matchesQuery(event: LiveEvent, query: string) {
   return query.split(/\s+/).every(term => {
@@ -72,11 +149,11 @@ function matchesQuery(event: LiveEvent, query: string) {
     if (colon > 0 && searchFields[term.slice(0, colon)]) {
       return searchFields[term.slice(0, colon)](event).toLowerCase().includes(term.slice(colon + 1))
     }
-    return [event.source, event.detail, event.port, event.status, event.action, event.actor, event.target, event.outcome, event.reason, event.userAgent, event.sourceSensor].join(' ').toLowerCase().includes(term)
+    return [event.source, event.destinationIp, event.detail, event.port, event.status, event.action, event.actor, event.target, event.outcome, event.reason, event.userAgent, event.sourceSensor, event.protocol, event.dnsQuery, event.dnsType].join(' ').toLowerCase().includes(term)
   })
 }
 
-function Icon({ name, size = 18 }: { name: 'download' | 'external' | 'search' | 'pause' | 'play' | 'close'; size?: number }) {
+function Icon({ name, size = 18 }: { name: 'download' | 'external' | 'search' | 'pause' | 'play' | 'close' | 'overview' | 'findings' | 'events' | 'rules' | 'assets' | 'reports' | 'captures'; size?: number }) {
   const common = { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const, 'aria-hidden': true as const }
   const paths = {
     download: <><path d="M12 4v11m0 0 4-4m-4 4-4-4" /><path d="M5 17v3h14v-3" /></>,
@@ -85,24 +162,31 @@ function Icon({ name, size = 18 }: { name: 'download' | 'external' | 'search' | 
     pause: <path d="M8 5v14M16 5v14" />,
     play: <path d="m8 5 11 7-11 7V5Z" />,
     close: <path d="m6 6 12 12M18 6 6 18" />,
+    overview: <><rect x="4" y="4" width="6" height="6" rx="1" /><rect x="14" y="4" width="6" height="6" rx="1" /><rect x="4" y="14" width="6" height="6" rx="1" /><rect x="14" y="14" width="6" height="6" rx="1" /></>,
+    findings: <><path d="M12 3 21 19H3L12 3Z" /><path d="M12 9v4m0 3h.01" /></>,
+    events: <path d="M3 12h4l2-5 4 10 3-7 2 2h3" />,
+    rules: <><path d="M4 7h10m4 0h2M4 17h2m4 0h10M14 4v6M6 14v6" /></>,
+    assets: <><circle cx="12" cy="6" r="3" /><circle cx="6" cy="18" r="3" /><circle cx="18" cy="18" r="3" /><path d="m10 8-3 7m7-7 3 7M9 18h6" /></>,
+    reports: <><path d="M6 3h9l4 4v14H6V3Z" /><path d="M15 3v5h4M9 13h7M9 17h7" /></>,
+    captures: <><rect x="3" y="5" width="18" height="15" rx="2" /><path d="M3 9h18M8 5V3h8v2" /></>,
   }
   return <svg {...common}>{paths[name]}</svg>
 }
 
 function ActivityChart({ events, findings, now, minutes }: { events: LiveEvent[]; findings: Finding[]; now: number; minutes: number }) {
   const buckets = activityBuckets(events, findings, now, minutes)
-  const max = Math.max(1, ...buckets.map(bucket => bucket.http + bucket.tcp + bucket.icmp))
-  const total = buckets.reduce((sum, bucket) => sum + bucket.http + bucket.tcp + bucket.icmp, 0)
+  const max = Math.max(1, ...buckets.map(bucket => bucket.http + bucket.tcp + bucket.icmp + bucket.host + bucket.network + bucket.dns))
+  const total = buckets.reduce((sum, bucket) => sum + bucket.http + bucket.tcp + bucket.icmp + bucket.host + bucket.network + bucket.dns, 0)
   const baseline = 140
   const chartHeight = 104
   const firstX = 46
-  const step = 43
-  const chartWidth = minutes === 8 ? 400 : 730
+  const step = minutes === 8 ? 43 : 55
+  const chartWidth = minutes === 8 ? 400 : 900
   const chartEnd = firstX + (minutes - 1) * step + 34
 
   return <div className="live-chart-wrap">
-    <div className="live-chart-summary"><strong>{total.toLocaleString()}</strong><span>events in view · latest 500 retained</span></div>
-    <svg className="live-chart" viewBox={'0 0 ' + chartWidth + ' 184'} role="img" aria-label={'Traffic in the last ' + minutes + ' minutes: ' + total + ' retained events. Mint bars show HTTP, blue bars show TCP, violet bars show ICMP, amber markers show findings.'}>
+    <div className="live-chart-summary"><strong>{total.toLocaleString()}</strong><span>{total === 1 ? 'event' : 'events'} in view · latest 1,500 retained</span></div>
+    <svg className="live-chart" viewBox={'0 0 ' + chartWidth + ' 184'} role="img" aria-label={'Traffic in the last ' + minutes + ' minutes: ' + total + ' retained events. Mint bars show HTTP, blue bars show TCP, violet bars show ICMP, coral bars show Windows host signals, amber bars show network flows, cyan bars show DNS, and yellow markers show findings.'}>
       <line x1="38" x2={chartEnd} y1="36" y2="36" className="live-chart-grid" />
       <line x1="38" x2={chartEnd} y1="88" y2="88" className="live-chart-grid" />
       <line x1="38" x2={chartEnd} y1={baseline} y2={baseline} className="live-chart-axis" />
@@ -113,17 +197,23 @@ function ActivityChart({ events, findings, now, minutes }: { events: LiveEvent[]
         const httpHeight = bucket.http / max * chartHeight
         const tcpHeight = bucket.tcp / max * chartHeight
         const icmpHeight = bucket.icmp / max * chartHeight
+        const hostHeight = bucket.host / max * chartHeight
+        const networkHeight = bucket.network / max * chartHeight
+        const dnsHeight = bucket.dns / max * chartHeight
         return <g key={bucket.atMs}>
-          <title>{shortTimeFormat.format(bucket.atMs) + ' · ' + bucket.http + ' HTTP · ' + bucket.tcp + ' TCP · ' + bucket.icmp + ' ICMP · ' + bucket.findings + ' findings'}</title>
+          <title>{shortTimeFormat.format(bucket.atMs) + ' · ' + bucket.http + ' HTTP · ' + bucket.tcp + ' TCP · ' + bucket.icmp + ' ICMP · ' + bucket.host + ' Windows host · ' + bucket.network + ' network · ' + bucket.dns + ' DNS · ' + bucket.findings + ' findings'}</title>
           <rect x={x} y={baseline - httpHeight} width="23" height={httpHeight} rx="2" className="live-chart-http" />
           <rect x={x} y={baseline - httpHeight - tcpHeight} width="23" height={tcpHeight} rx="2" className="live-chart-tcp" />
           <rect x={x} y={baseline - httpHeight - tcpHeight - icmpHeight} width="23" height={icmpHeight} rx="2" className="live-chart-icmp" />
-          {bucket.findings > 0 && <circle cx={x + 11.5} cy={Math.max(19, baseline - httpHeight - tcpHeight - icmpHeight - 9)} r="4.5" className="live-chart-finding" />}
+          <rect x={x} y={baseline - httpHeight - tcpHeight - icmpHeight - networkHeight - dnsHeight - hostHeight} width="23" height={hostHeight} rx="2" className="live-chart-host" />
+          <rect x={x} y={baseline - httpHeight - tcpHeight - icmpHeight - networkHeight} width="23" height={networkHeight} rx="2" className="live-chart-network" />
+          <rect x={x} y={baseline - httpHeight - tcpHeight - icmpHeight - networkHeight - dnsHeight} width="23" height={dnsHeight} rx="2" className="live-chart-dns" />
+          {bucket.findings > 0 && <circle cx={x + 11.5} cy={Math.max(19, baseline - httpHeight - tcpHeight - icmpHeight - networkHeight - dnsHeight - hostHeight - 9)} r="4.5" className="live-chart-finding" />}
         </g>
       })}
       {[0, Math.floor((minutes - 1) / 2), minutes - 1].map(index => <text key={index} x={firstX + index * step + 11.5} y="169" textAnchor="middle" className="live-chart-label">{shortTimeFormat.format(buckets[index].atMs)}</text>)}
     </svg>
-    <div className="live-chart-legend"><span><i className="is-http" />HTTP</span><span><i className="is-tcp" />TCP</span><span><i className="is-icmp" />ICMP</span><span><i className="is-finding" />Finding</span></div>
+    <div className="live-chart-legend"><span><i className="is-http" />HTTP</span><span><i className="is-tcp" />TCP</span><span><i className="is-icmp" />ICMP</span><span><i className="is-network" />Network</span><span><i className="is-dns" />DNS</span><span><i className="is-host" />Windows host</span><span><i className="is-finding" />Finding</span></div>
   </div>
 }
 
@@ -135,8 +225,14 @@ export default function LiveLab() {
   const [query, setQuery] = useState('')
   const [kindFilter, setKindFilter] = useState('all')
   const [resultFilter, setResultFilter] = useState('all')
+  const [findingQuery, setFindingQuery] = useState('')
+  const [findingSeverity, setFindingSeverity] = useState('all')
+  const [findingStatus, setFindingStatus] = useState('all')
   const [focusedFindingId, setFocusedFindingId] = useState<string | null>(null)
+  const [focusedEvents, setFocusedEvents] = useState<LiveEvent[] | null>(null)
+  const [evidenceStatus, setEvidenceStatus] = useState('')
   const [detail, setDetail] = useState<Detail | null>(null)
+  const [detailCopyStatus, setDetailCopyStatus] = useState('')
   const [activityPulse, setActivityPulse] = useState(0)
   const [findingPulse, setFindingPulse] = useState(0)
   const [recentBatch, setRecentBatch] = useState<{ first: number; last: number; count: number } | null>(null)
@@ -144,9 +240,30 @@ export default function LiveLab() {
   const [motionEnabled, setMotionEnabled] = useState(() => !window.matchMedia('(prefers-reduced-motion: reduce)').matches)
   const [exporting, setExporting] = useState(false)
   const [exportStatus, setExportStatus] = useState('')
-  const previous = useRef<{ total: number; findings: Map<string, string> } | null>(null)
+  const [captureNotice, setCaptureNotice] = useState('')
+  const [activeView, setActiveView] = useState<'overview' | 'operations' | 'search' | 'coverage' | 'reports' | 'captures'>('overview')
+  const [newEventCount, setNewEventCount] = useState(0)
+  const focusedFindingRef = useRef<string | null>(null)
+  const previous = useRef<{ total: number; sessionId?: string; findings: Map<string, string> } | null>(null)
   const closeButton = useRef<HTMLButtonElement>(null)
-  const streamPanel = useRef<HTMLElement>(null)
+  const detailPanel = useRef<HTMLElement>(null)
+  const workspace = useRef<HTMLDivElement>(null)
+  const activeViewRef = useRef(activeView)
+  const frozenRef = useRef(frozen)
+  frozenRef.current = frozen
+
+  const openDetail = (next: Detail) => {
+    setDetailCopyStatus('')
+    setDetail(next)
+  }
+  const copyEventRecord = async (event: LiveEvent) => {
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(event, null, 2))
+      setDetailCopyStatus('Copied event JSON')
+    } catch {
+      setDetailCopyStatus('Clipboard unavailable')
+    }
+  }
 
   useEffect(() => {
     const previousTitle = document.title
@@ -165,13 +282,25 @@ export default function LiveLab() {
         const next = await response.json() as Snapshot
         if (!active) return
         const prior = previous.current
-        if (prior && next.totalEvents > prior.total) {
+        if (next.sessionId) {
+          let storedSessionId: string | null = null
+          try { storedSessionId = window.sessionStorage.getItem('authlens.captureSession') } catch { /* Storage may be disabled. */ }
+          const previousSessionId = prior?.sessionId || storedSessionId
+          if (previousSessionId && previousSessionId !== next.sessionId) {
+            setCaptureNotice('The active capture changed. The previous capture and its events remain available in Investigations.')
+          }
+          try { window.sessionStorage.setItem('authlens.captureSession', next.sessionId) } catch { /* Storage may be disabled. */ }
+        }
+        const sameCapture = Boolean(prior && prior.sessionId === next.sessionId)
+        if (sameCapture && prior && next.totalEvents > prior.total) {
+          const addedEvents = next.totalEvents - prior.total
           setActivityPulse(value => value + 1)
-          setRecentBatch({ first: prior.total + 1, last: next.totalEvents, count: next.totalEvents - prior.total })
+          setRecentBatch({ first: prior.total + 1, last: next.totalEvents, count: addedEvents })
+          if (activeViewRef.current !== 'operations' || frozenRef.current || focusedFindingRef.current) setNewEventCount(count => count + addedEvents)
           window.clearTimeout(batchTimer)
           batchTimer = window.setTimeout(() => setRecentBatch(null), 5000)
         }
-        if (prior) {
+        if (prior && sameCapture) {
           const changed: Record<string, 'New' | 'Updated'> = {}
           for (const finding of next.findings) {
             const signature = finding.lastMs + ':' + finding.count
@@ -185,12 +314,20 @@ export default function LiveLab() {
             findingTimer = window.setTimeout(() => setRecentFindings({}), 5000)
           }
         }
-        if (prior && next.totalEvents < prior.total) {
+        if (prior && (next.totalEvents < prior.total || Boolean(prior.sessionId && next.sessionId && prior.sessionId !== next.sessionId))) {
+          if (next.totalEvents < prior.total && !(prior.sessionId && next.sessionId && prior.sessionId !== next.sessionId)) {
+            setCaptureNotice('The event counter reset. This usually means the monitor started a new in-memory capture; it is not a tampering finding.')
+          }
           setFrozen(null)
+          setNewEventCount(0)
           setRecentBatch(null)
           setRecentFindings({})
+          focusedFindingRef.current = null
+          setFocusedFindingId(null)
+          setFocusedEvents(null)
+          setEvidenceStatus('')
         }
-        previous.current = { total: next.totalEvents, findings: new Map(next.findings.map(finding => [finding.id, finding.lastMs + ':' + finding.count])) }
+        previous.current = { total: next.totalEvents, sessionId: next.sessionId, findings: new Map(next.findings.map(finding => [finding.id, finding.lastMs + ':' + finding.count])) }
         setData(next)
         setConnected(true)
         setUpdatedAt(Date.now())
@@ -211,7 +348,13 @@ export default function LiveLab() {
     closeButton.current?.focus()
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') setDetail(null)
-      if (event.key === 'Tab') { event.preventDefault(); closeButton.current?.focus() }
+      if (event.key === 'Tab') {
+        const focusable = Array.from(detailPanel.current?.querySelectorAll<HTMLElement>('button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])') ?? [])
+        const first = focusable[0]
+        const last = focusable[focusable.length - 1]
+        if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus() }
+        else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus() }
+      }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => { window.removeEventListener('keydown', onKeyDown); document.body.style.overflow = priorOverflow; priorFocus?.focus() }
@@ -219,15 +362,35 @@ export default function LiveLab() {
 
   const visible = frozen?.snapshot ?? data
   const targetUrl = data?.targetUrl ?? 'Waiting for target address…'
+  const targetDisplay = targetUrl.replace(/^https?:\/\//, '').replace(/\/$/, '')
   const latestEvent = visible?.events[0]
   const sources = new Set(visible?.events.map(event => event.source)).size
   const httpErrors = visible?.events.filter(event => event.kind === 'http' && (event.status ?? 0) >= 400).length ?? 0
+  const highFindings = visible?.findings.filter(finding => finding.severity === 'High').length ?? 0
+  const priority = { High: 0, Medium: 1, Info: 2 }
+  const triagePriority: Record<string, number> = { new: 0, investigating: 1, acknowledged: 2, resolved: 3, false_positive: 4 }
+  const topFindings = [...(visible?.findings ?? [])].sort((a, b) => priority[a.severity] - priority[b.severity] || b.lastMs - a.lastMs).slice(0, 4)
+  const normalizedFindingQuery = findingQuery.trim().toLowerCase()
+  const filteredFindings = [...(visible?.findings ?? [])]
+    .filter(finding => findingSeverity === 'all' || finding.severity.toLowerCase() === findingSeverity)
+    .filter(finding => findingStatus === 'all' || (finding.triageStatus || 'new') === findingStatus)
+    .filter(finding => !normalizedFindingQuery || [finding.title, finding.source, finding.evidence, finding.technique, finding.techniqueName, finding.assignee].join(' ').toLowerCase().includes(normalizedFindingQuery))
+    .sort((a, b) => (triagePriority[a.triageStatus || 'new'] ?? 5) - (triagePriority[b.triageStatus || 'new'] ?? 5) || priority[a.severity] - priority[b.severity] || b.lastMs - a.lastMs)
+  const openFindings = visible?.findings.filter(finding => !['resolved', 'false_positive'].includes(finding.triageStatus || 'new')).length ?? 0
+  const signalEvents: LiveEvent[] = []
+  const sampledKinds = new Set<LiveEvent['kind']>()
+  for (const event of visible?.events ?? []) {
+    if (sampledKinds.has(event.kind)) continue
+    signalEvents.push(event)
+    sampledKinds.add(event.kind)
+    if (signalEvents.length === 5) break
+  }
+  const telemetry = (['http', 'connection', 'icmp', 'network', 'dns', 'host'] as const).map(kind => ({ kind, count: visible?.events.filter(event => event.kind === kind).length ?? 0 }))
   const unseen = frozen && data ? Math.max(0, data.totalEvents - frozen.snapshot.totalEvents) : 0
   const normalizedQuery = query.trim().toLowerCase()
   const focusedFinding = visible?.findings.find(finding => finding.id === focusedFindingId)
-  const focusedEventIds = focusedFinding ? new Set(focusedFinding.eventIds) : null
-  const shown = visible?.events.map((event, index) => ({ event, sequence: visible.totalEvents - index })).filter(({ event, sequence }) => {
-    if (focusedEventIds && !focusedEventIds.has(sequence)) return false
+  const eventsInView = focusedFinding ? focusedEvents ?? [] : visible?.events ?? []
+  const shown = eventsInView.map((event, index) => ({ event, sequence: event.sequence ?? (visible?.totalEvents ?? 0) - index })).filter(({ event }) => {
     if (kindFilter !== 'all' && event.kind !== kindFilter) return false
     if (resultFilter === 'ok' && (event.status === null || event.status >= 400)) return false
     if (resultFilter === 'error' && (event.status === null || event.status < 400)) return false
@@ -236,92 +399,271 @@ export default function LiveLab() {
     if (resultFilter === 'icmp-allowed' && (event.kind !== 'icmp' || event.outcome !== 'Allowed')) return false
     return !normalizedQuery || matchesQuery(event, normalizedQuery)
   }) ?? []
+  const shownSources = new Set(shown.map(({ event }) => event.source)).size
+  const shownAttention = shown.filter(({ event }) => (event.status ?? 0) >= 400 || event.outcome === 'Blocked').length
+
+  async function archivedCaptureEvents(sessionId: string) {
+    const events: LiveEvent[] = []
+    let before: number | undefined
+    while (true) {
+      const params = new URLSearchParams({ sessionId, limit: '200' })
+      if (before) params.set('before', String(before))
+      const response = await fetch('/api/events?' + params, { cache: 'no-store' })
+      if (!response.ok) throw new Error('Archive returned ' + response.status)
+      const page = await response.json() as EventPage
+      events.push(...page.events)
+      setExportStatus('Loading capture events… ' + events.length.toLocaleString())
+      if (!page.hasMore || !page.events.length) return events
+      before = page.events[page.events.length - 1].sequence
+      if (!before || events.length >= 100_000) throw new Error('Capture exceeds the 100,000-event EVTX limit.')
+    }
+  }
 
   async function downloadEvents() {
-    if (!data?.events.length || exporting) return
+    if (!data?.sessionId || !data.events.length || exporting) return
     setExporting(true)
-    setExportStatus('')
+    setExportStatus('Loading capture events…')
     try {
+      const events = await archivedCaptureEvents(data.sessionId)
+      setExportStatus('Creating EVTX from ' + events.length.toLocaleString() + ' events…')
       const wasm = await import('./wasm/pkg/authlens_analyzer.js')
       await wasm.default()
-      const bytes = wasm.export_live_evtx(data.events)
+      const bytes = wasm.export_live_evtx(events.map(event => ({
+        ...event,
+        serverTimeMs: data.serverTimeMs,
+        eventsOutsideRetention: 0,
+        sensorSequenceGaps: data.sensorSequenceGaps ?? 0,
+      })))
       if (new TextDecoder().decode(bytes.slice(0, 8)) !== 'ElfFile\0') throw new Error('Invalid EVTX header')
       const blob = new Blob([new Uint8Array(bytes).buffer as ArrayBuffer], { type: 'application/octet-stream' })
       const url = URL.createObjectURL(blob)
       const anchor = document.createElement('a')
       anchor.href = url
-      anchor.download = 'authlens-live-events-' + new Date().toISOString().replace(/[:.]/g, '-') + '.evtx'
+      anchor.download = 'authlens-capture-' + data.sessionId + '-' + new Date().toISOString().replace(/[:.]/g, '-') + '.evtx'
       document.body.append(anchor)
       anchor.click()
       anchor.remove()
       window.setTimeout(() => URL.revokeObjectURL(url), 0)
-      setExportStatus('Downloaded ' + data.events.length.toLocaleString() + ' retained events.')
-    } catch {
-      setExportStatus('EVTX download failed. Check the live monitor connection.')
+      setExportStatus('Downloaded all ' + events.length.toLocaleString() + ' capture events.')
+    } catch (error) {
+      setExportStatus(error instanceof Error ? error.message : 'EVTX download failed. Check the live monitor connection.')
     } finally {
       setExporting(false)
     }
   }
 
+  async function showFindingEvents(finding: Finding) {
+    if (!visible?.sessionId) return
+    focusedFindingRef.current = finding.id
+    setFocusedFindingId(finding.id)
+    setFocusedEvents(null)
+    setEvidenceStatus('Loading archived evidence…')
+    setQuery('')
+    setKindFilter('all')
+    setResultFilter('all')
+    navigateToView('operations')
+    setDetail(null)
+    try {
+      const response = await fetch('/api/events/by-sequence', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: visible.sessionId, eventIds: finding.eventIds }),
+      })
+      if (!response.ok) throw new Error('Archive returned ' + response.status)
+      const events = await response.json() as LiveEvent[]
+      setFocusedEvents(events)
+      setEvidenceStatus(events.length === finding.eventIds.length
+        ? events.length.toLocaleString() + ' archived events loaded'
+        : events.length.toLocaleString() + ' of ' + finding.eventIds.length.toLocaleString() + ' archived events loaded')
+    } catch (error) {
+      setFocusedEvents([])
+      setEvidenceStatus(error instanceof Error ? error.message : 'Archived evidence could not be loaded.')
+    }
+  }
+
+  function clearFindingEvents() {
+    focusedFindingRef.current = null
+    setFocusedFindingId(null)
+    setFocusedEvents(null)
+    setEvidenceStatus('')
+    setNewEventCount(0)
+  }
+
+  function applyFindingUpdate(updated: Finding) {
+    setData(current => current ? { ...current, findings: current.findings.map(finding => finding.id === updated.id ? updated : finding) } : current)
+    setDetail(current => current?.type === 'finding' && current.value.id === updated.id ? { type: 'finding', value: updated } : current)
+  }
+
+  function navigateToView(view: typeof activeView) {
+    activeViewRef.current = view
+    setActiveView(view)
+    if (view === 'operations' && !frozen && !focusedFindingRef.current) setNewEventCount(0)
+    if (workspace.current) workspace.current.scrollTop = 0
+  }
+
   return <div className={'live-shell ' + (motionEnabled ? 'motion-on' : 'motion-off')}>
     <header className="live-topbar">
       <div className="live-brand"><span className="live-brand-mark">◇</span><strong>auth<span>lens</span></strong><span className="live-tag">DOCKER LAB</span></div>
-      <a href="https://augustx-ln.github.io/authlens/" target="_blank" rel="noreferrer">File analysis <Icon name="external" size={14} /></a>
+      <div className="live-topbar-tools">
+        <div className="live-topbar-target">
+          <span>DEFENDED TARGET</span>
+          {data ? <a href={targetUrl} target="_blank" rel="noreferrer" title={targetUrl} aria-label={'Open defended lab target ' + targetDisplay}><strong>{targetDisplay}</strong><Icon name="external" size={13} /></a> : <strong>{targetDisplay}</strong>}
+        </div>
+        <span className={'live-status live-topbar-status ' + (connected ? frozen ? 'is-frozen' : 'is-connected' : 'is-disconnected')} role="status"><i /><span className="live-status-label">{connected ? frozen ? 'View frozen' : 'Monitoring live' : data ? 'Reconnecting…' : 'Connecting…'}</span><span className="live-status-short">{connected ? frozen ? 'Frozen' : 'Live' : data ? 'Retrying' : 'Starting'}</span></span>
+        <a className="live-file-analysis" href="https://augustx-ln.github.io/authlens/" target="_blank" rel="noreferrer">File analysis <Icon name="external" size={14} /></a>
+      </div>
     </header>
     <main className="live-main">
+      <div ref={workspace} className="live-workspace">
       <div className="live-heading">
-        <div><p className="live-kicker">LIVE MONITOR</p><h1>Lab activity at a glance</h1><p>Watch connections, web requests, and allowed or blocked ICMP as they arrive.</p></div>
+        <div><p className="live-kicker">LIVE MONITOR / {activeView === 'operations' ? 'FINDINGS + EVENTS' : activeView === 'coverage' ? 'DETECTION + COVERAGE' : activeView.toUpperCase()}</p><h1>{activeView === 'overview' ? 'Live security overview' : activeView === 'operations' ? 'Findings and live events' : activeView === 'search' ? 'Archive search' : activeView === 'coverage' ? 'Detection & coverage' : activeView === 'reports' ? 'Investigation reports' : 'Capture sessions'}</h1><p>{activeView === 'overview' ? 'Triage findings, inspect fresh signals, and check capture health.' : activeView === 'operations' ? 'Work the detection queue while the supporting telemetry stays in view.' : activeView === 'search' ? 'Search complete evidence across live and saved captures.' : activeView === 'coverage' ? 'Configure detection rules alongside sensor health and observed assets.' : activeView === 'reports' ? 'Summarize a full capture for review, export, or printing.' : 'Manage live and saved investigations.'}</p></div>
         <div className="live-heading-actions">
-          <span className={'live-status ' + (connected ? frozen ? 'is-frozen' : 'is-connected' : 'is-disconnected')} role="status"><i />{connected ? frozen ? 'View frozen' : 'Monitoring live' : data ? 'Reconnecting…' : 'Connecting…'}</span>
-          <button className="live-download" type="button" onClick={downloadEvents} disabled={!data?.events.length || exporting}><Icon name="download" size={16} />{exporting ? 'Creating EVTX…' : 'Download .evtx'}</button>
+          <nav className="live-view-shortcuts" aria-label="Monitor sections">
+            {([['overview', 'Overview'], ['operations', 'Findings & events'], ['search', 'Archive search'], ['coverage', 'Detection & coverage'], ['reports', 'Reports'], ['captures', 'Capture sessions']] as const).map(([view, label]) => <button key={view} type="button" aria-current={activeView === view ? 'page' : undefined} onClick={() => navigateToView(view)}><Icon name={view === 'search' ? 'search' : view === 'operations' ? 'findings' : view === 'coverage' ? 'rules' : view} size={16} /><span>{label}</span>{view === 'operations' && <><small>{visible?.findings.length ?? 0}</small>{newEventCount > 0 && <small className="live-unread-badge" aria-label={newEventCount + ' new events'} title={newEventCount + ' new events'}>{newEventCount > 99 ? '99+' : newEventCount + ' new'}</small>}</>}</button>)}
+          </nav>
+          <button className="live-download" type="button" onClick={downloadEvents} disabled={!data?.events.length || exporting}><Icon name="download" size={16} />{exporting ? 'Creating EVTX…' : 'Download capture .evtx'}</button>
         </div>
       </div>
-      <div className="live-target">
-        <div><span>LAB TARGET</span><strong>{targetUrl}</strong><small>HTTP 8080 · TCP probes 8081–8087 · ICMP on VMnet8</small></div>
-        <div className="live-target-end"><span>{updatedAt ? 'Last updated ' + formatTime(updatedAt) : 'Waiting for connection'}</span>{data && <a href={targetUrl} target="_blank" rel="noreferrer">Open target <Icon name="external" size={14} /></a>}</div>
-      </div>
+      {captureNotice && <div className="live-capture-notice" role="status"><span>{captureNotice}</span><button type="button" onClick={() => setCaptureNotice('')}>Dismiss</button></div>}
+      {activeView === 'overview' && <>
       <div className="live-metrics">
-        <div><span>Events observed</span><strong>{(visible?.totalEvents ?? 0).toLocaleString()}</strong><small>Since container start</small></div>
-        <div><span>Findings</span><strong>{visible?.findings.length ?? 0}</strong><small>Patterns to review</small></div>
-        <div><span>Observed sources</span><strong>{sources}</strong><small>In retained events</small></div>
-        <div><span>HTTP errors</span><strong>{httpErrors}</strong><small>4xx / 5xx in retained events</small></div>
+        <div><span>Events observed</span><strong>{(visible?.totalEvents ?? 0).toLocaleString()}</strong><small>Active capture</small></div>
+        <div><span>Findings to review</span><strong>{visible?.findings.length ?? 0}</strong><small>{highFindings} high severity</small></div>
+        <div><span>Observed sources</span><strong>{sources}</strong><small>Latest {visible?.events.length ?? 0} retained events</small></div>
+        <div className={(data?.sensorSequenceGaps ?? 0) > 0 ? 'is-warning' : ''}><span>Sensor sequence gaps</span><strong>{(data?.sensorSequenceGaps ?? 0).toLocaleString()}</strong><small>Unresolved in this capture</small></div>
+      </div>
+      <div className="live-integrity" aria-label="Capture health">
+        <span><small>Capture</small><strong>{data?.sessionId ? data.sessionId.slice(0, 12) : 'Connecting'}</strong></span>
+        <span><small>Heartbeat</small><strong>{data?.serverTimeMs ? formatTime(data.serverTimeMs) : 'Waiting'}</strong></span>
+        <span><small>Archive</small><strong>{(data?.archivedEvents ?? 0).toLocaleString()} events · {data?.archiveErrors ?? 0} errors</strong></span>
+        <span><small>HTTP errors</small><strong>{httpErrors} in retained events</strong></span>
       </div>
       <div className="live-overview-grid">
         <section className="live-panel live-activity-panel" aria-labelledby="activity-title">
-          <div className="live-panel-heading"><div><span className="live-kicker">ACTIVITY</span><h2 id="activity-title">Traffic over the last <span className="live-desktop-only">15</span><span className="live-mobile-only">8</span> minutes</h2></div><span>Retained events only</span></div>
-          <div className="live-flow-heading"><strong>Live detection</strong><div className="live-flow-controls"><span className={'live-flow-state ' + (connected && !frozen ? 'is-listening' : '')}><i />{frozen ? 'View frozen' : !connected ? 'Reconnecting' : recentBatch ? '+' + recentBatch.count + (recentBatch.count === 1 ? ' new event' : ' new events') : 'Listening for traffic'}</span><button className="live-motion-toggle" type="button" aria-pressed={motionEnabled} onClick={() => setMotionEnabled(value => !value)}>{motionEnabled ? 'Motion on' : 'Motion off'}</button></div></div>
+          <div className="live-panel-heading"><div><span className="live-kicker">TRAFFIC TIMELINE</span><h2 id="activity-title">Activity · last <span className="live-desktop-only">15</span><span className="live-mobile-only">8</span> minutes</h2></div><span>Latest 1,500 events</span></div>
+          <div className="live-flow-heading"><strong>Live detection path</strong><div className="live-flow-controls"><span className={'live-flow-state ' + (connected && !frozen ? 'is-listening' : '')}><i />{frozen ? 'View frozen' : !connected ? 'Reconnecting' : recentBatch ? '+' + recentBatch.count + (recentBatch.count === 1 ? ' new event' : ' new events') : 'Listening for traffic'}</span><button className="live-motion-toggle" type="button" aria-pressed={motionEnabled} onClick={() => setMotionEnabled(value => !value)}>{motionEnabled ? 'Motion on' : 'Motion off'}</button></div></div>
           <div className="live-flow">
             <div className="live-flow-node"><span>OBSERVED SOURCE</span><strong>{latestEvent?.source ?? '—'}</strong></div>
             <div className={'live-flow-route ' + (connected && !frozen ? 'is-listening' : '')}><span className="live-flow-line" />{activityPulse > 0 && !frozen && connected && <span key={activityPulse} className="live-flow-pulse" />}</div>
-            <div className={'live-flow-node is-target ' + (findingPulse > 0 && !frozen && connected ? 'has-finding' : '')} key={findingPulse}><span>LAB TARGET</span><strong>{latestEvent?.kind === 'icmp' ? 'ICMP' : ':' + (latestEvent?.port ?? '8080–8087')}</strong></div>
+            <div className={'live-flow-node is-target ' + (findingPulse > 0 && !frozen && connected ? 'has-finding' : '')} key={findingPulse}><span>{latestEvent?.kind === 'host' ? 'WINDOWS HOST' : latestEvent?.kind === 'dns' ? 'DNS DESTINATION' : 'LAB TARGET'}</span><strong>{latestEvent?.kind === 'host' ? 'EVENT ' + (latestEvent.hostEventId ?? 4104) : latestEvent?.dnsQuery ?? latestEvent?.destinationIp ?? (latestEvent?.kind === 'icmp' ? 'ICMP' : ':' + (latestEvent?.port ?? '8080–8087'))}</strong></div>
           </div>
-          <p className="live-flow-caption">{latestEvent ? 'Last observed ' + formatTime(latestEvent.atMs) + ' · ' + (latestEvent.kind === 'icmp' ? '' : latestEvent.kind === 'http' ? 'HTTP ' : 'TCP ') + latestEvent.detail : 'Send traffic to the lab target to see activity here.'}</p>
           {visible && updatedAt ? <><div className="live-chart-desktop"><ActivityChart events={visible.events} findings={visible.findings} now={frozen?.atMs ?? updatedAt} minutes={15} /></div><div className="live-chart-mobile"><ActivityChart events={visible.events} findings={visible.findings} now={frozen?.atMs ?? updatedAt} minutes={8} /></div></> : <div className="live-chart-loading">Connecting to the lab monitor…</div>}
         </section>
-        <section className="live-panel live-findings-panel" aria-labelledby="findings-title">
-          <div className="live-panel-heading"><div><span className="live-kicker">DETECTION RESULTS</span><h2 id="findings-title">Findings to investigate</h2></div><span>{visible?.findings.length ?? 0}</span></div>
-          {visible?.findings.length ? <div className="live-findings">{visible.findings.map(finding => <button className={'live-finding ' + (!frozen && recentFindings[finding.id] ? 'is-recent' : '')} key={finding.id + ':' + finding.lastMs + ':' + finding.count} type="button" onClick={() => setDetail({ type: 'finding', value: finding })}><span className="live-finding-top"><span className={'live-severity ' + finding.severity.toLowerCase()}>{finding.severity}</span>{!frozen && recentFindings[finding.id] && <span className="live-finding-new">{recentFindings[finding.id]}</span>}</span><strong>{finding.title}</strong><small>{finding.source + ' · ' + finding.count + (finding.count === 1 ? ' occurrence' : ' occurrences')}</small><span className="live-finding-time">Latest {formatTime(finding.lastMs)}</span></button>)}</div> : <div className="live-empty">No findings yet. Detection results will appear here when lab traffic matches a rule.</div>}
+        <section className="live-panel live-triage-panel" aria-labelledby="triage-title">
+          <div className="live-panel-heading"><div><span className="live-kicker">TRIAGE QUEUE</span><h2 id="triage-title">Priority findings</h2></div><button type="button" className="live-panel-link" onClick={() => navigateToView('operations')}>View all →</button></div>
+          {topFindings.length ? <div className="live-triage-list">{topFindings.map(finding => <button key={finding.id} type="button" onClick={() => openDetail({ type: 'finding', value: finding })}><span className={'live-severity ' + finding.severity.toLowerCase()}>{finding.severity}</span><strong>{finding.title}</strong><small>{finding.source} · {finding.count} {finding.count === 1 ? 'occurrence' : 'occurrences'}</small><span>Latest {formatTime(finding.lastMs)}</span></button>)}</div> : <div className="live-empty">No findings in the active capture.</div>}
         </section>
       </div>
-      <section ref={streamPanel} className="live-panel live-stream-panel" aria-labelledby="stream-title">
-        <div className="live-panel-heading"><div><span className="live-kicker">EVENT STREAM</span><h2 id="stream-title">Latest activity</h2></div><div className="live-stream-meta"><span>{shown.length.toLocaleString() + ' shown · ' + (visible?.events.length.toLocaleString() ?? 0) + ' retained'}</span>{!frozen && recentBatch && <strong role="status">{'+' + recentBatch.count + ' new'}</strong>}</div></div>
-        <div className="live-stream-toolbar">
-          <label className="live-search"><Icon name="search" size={17} /><input value={query} onChange={event => setQuery(event.target.value)} placeholder="Search or filter source:, actor:, action:, status:" aria-label="Search events" /></label>
-          <select value={kindFilter} onChange={event => setKindFilter(event.target.value)} aria-label="Filter event type"><option value="all">All types</option><option value="http">HTTP</option><option value="connection">TCP</option><option value="icmp">ICMP</option></select>
-          <select value={resultFilter} onChange={event => setResultFilter(event.target.value)} aria-label="Filter result"><option value="all">All results</option><option value="ok">HTTP below 400</option><option value="error">HTTP 4xx / 5xx</option><option value="accepted">TCP accepted</option><option value="icmp-blocked">ICMP blocked</option><option value="icmp-allowed">ICMP allowed</option></select>
-          <button className={'live-freeze ' + (frozen ? 'is-frozen' : '')} type="button" onClick={() => setFrozen(frozen ? null : data ? { snapshot: data, atMs: Date.now() } : null)} disabled={!data}><Icon name={frozen ? 'play' : 'pause'} size={16} />{frozen ? 'Resume live' + (unseen ? ' · ' + unseen + ' new' : '') : 'Freeze view'}</button>
-        </div>
-        {focusedFinding && <div className="live-evidence-filter" role="status"><span>Related events for <strong>{focusedFinding.title}</strong> · {shown.length} retained</span><button type="button" onClick={() => setFocusedFindingId(null)}>Show all events</button></div>}
-        <div className="live-table-scroll" role="region" aria-label="Latest live events" tabIndex={0}><table><thead><tr><th>Time</th><th>Observed source</th><th>Activity</th><th>Account / actor</th><th>Target</th><th>Result</th></tr></thead><tbody>{shown.length ? shown.map(({ event, sequence }, index) => <tr key={sequence} className={!frozen && recentBatch && sequence >= recentBatch.first && sequence <= recentBatch.last ? 'live-row-new' : ''} style={{ animationDelay: Math.min(index, 6) * 55 + 'ms' }} onClick={() => setDetail({ type: 'event', value: event })} onKeyDown={key => { if (key.key === 'Enter' || key.key === ' ') { key.preventDefault(); setDetail({ type: 'event', value: event }) } }} tabIndex={0} aria-label={'View ' + activityLabel(event) + ' from ' + event.source}><td>{formatTime(event.atMs)}</td><td>{event.source}</td><td><strong className="live-activity-name">{activityLabel(event)}</strong>{event.action && <small className="live-activity-request">{event.detail}</small>}</td><td>{event.actor || '—'}</td><td>{event.target || '—'}</td><td><span className={'live-result ' + ((event.status ?? 0) >= 400 || (event.kind === 'icmp' && event.outcome === 'Blocked') ? 'is-error' : '')}>{resultLabel(event)}</span></td></tr>) : <tr><td colSpan={6} className="live-empty-cell">{visible?.events.length ? 'No events match these filters.' : 'Waiting for traffic to the lab target.'}</td></tr>}</tbody></table></div>
-        {exportStatus && <p className="live-export-status" role="status">{exportStatus}</p>}
-      </section>
-      <p className="live-footnote">The VMnet8 listener captures HTTP and TCP peer IPs; ICMP outcomes come from Windows Firewall logging. Container-only events may still show a gateway. Events and findings stay in monitor memory and clear on restart. The EVTX export contains up to 500 AuthLens lab events, not a Windows Security log.</p>
+      <div className="live-overview-bottom">
+        <section className="live-panel live-signals-panel" aria-labelledby="signals-title">
+          <div className="live-panel-heading"><div><span className="live-kicker">RECENT SIGNALS</span><h2 id="signals-title">Latest signal by type</h2></div><button type="button" className="live-panel-link" onClick={() => { clearFindingEvents(); navigateToView('operations') }}>Open live telemetry →</button></div>
+          {signalEvents.length ? <div className="live-signal-list">{signalEvents.map(event => <button key={event.sequence ?? event.kind + event.atMs} type="button" onClick={() => openDetail({ type: 'event', value: event })}><span className={'live-signal-kind is-' + event.kind}>{event.kind === 'connection' ? 'TCP' : event.kind === 'network' ? 'FLOW' : event.kind.toUpperCase()}</span><strong>{activityLabel(event)}</strong><small>{event.source} · {formatTime(event.atMs)}</small></button>)}</div> : <div className="live-empty">Waiting for traffic from the lab.</div>}
+        </section>
+        <section className="live-panel live-coverage-panel" aria-labelledby="coverage-title">
+          <div className="live-panel-heading"><div><span className="live-kicker">DATA COVERAGE</span><h2 id="coverage-title">Retained telemetry mix</h2></div><span>{visible?.events.length ?? 0} events</span></div>
+          <div className="live-coverage-content"><div className="live-coverage-bar" role="img" aria-label={telemetry.filter(item => item.count).map(item => item.kind + ' ' + item.count).join(', ') || 'No retained events'}>{telemetry.filter(item => item.count).map(item => <span key={item.kind} className={'is-' + item.kind} style={{ flexGrow: item.count }} />)}</div><div className="live-coverage-list">{telemetry.filter(item => item.count).map(item => <span key={item.kind}><i className={'is-' + item.kind} />{item.kind === 'connection' ? 'TCP' : item.kind === 'network' ? 'Flow' : item.kind.toUpperCase()} <strong>{item.count.toLocaleString()}</strong></span>)}</div><p>Counts and source coverage reflect the latest {visible?.events.length ?? 0} retained events. Detection rules use up to 10,000 events from this capture.</p></div>
+        </section>
+      </div></>}
+      {activeView === 'operations' && <section className="live-operations" aria-label="Finding triage and live event stream">
+        <section className="live-panel live-stream-panel" aria-labelledby="stream-title">
+          <div className="live-panel-heading"><div><span className="live-kicker">LIVE TELEMETRY</span><h2 id="stream-title">Event stream</h2></div><div className="live-stream-meta"><span>{focusedFinding ? shown.length.toLocaleString() + ' related · ' + shownSources + ' sources' : shown.length.toLocaleString() + ' shown · ' + (visible?.events.length.toLocaleString() ?? 0) + ' retained · ' + shownAttention + ' attention'}</span>{!frozen && recentBatch && <strong role="status">{'+' + recentBatch.count + ' new'}</strong>}</div></div>
+          <div className="live-stream-toolbar">
+            <label className="live-search"><Icon name="search" size={17} /><input value={query} onChange={event => setQuery(event.target.value)} placeholder="Search source:, destination:, actor:, action:, protocol:" aria-label="Search events" /></label>
+            <select value={kindFilter} onChange={event => setKindFilter(event.target.value)} aria-label="Filter event type"><option value="all">All types</option><option value="http">HTTP</option><option value="connection">TCP</option><option value="network">Network flows</option><option value="dns">DNS</option><option value="icmp">ICMP</option><option value="host">Windows host</option></select>
+            <select value={resultFilter} onChange={event => setResultFilter(event.target.value)} aria-label="Filter result"><option value="all">All results</option><option value="ok">HTTP below 400</option><option value="error">HTTP 4xx / 5xx</option><option value="accepted">TCP accepted</option><option value="icmp-blocked">ICMP blocked</option><option value="icmp-allowed">ICMP allowed</option></select>
+            <button className={'live-freeze ' + (frozen ? 'is-frozen' : '')} type="button" onClick={() => { if (frozen && activeViewRef.current === 'operations') setNewEventCount(0); setFrozen(frozen ? null : data ? { snapshot: data, atMs: Date.now() } : null) }} disabled={!data}><Icon name={frozen ? 'play' : 'pause'} size={16} />{frozen ? 'Resume live' + (unseen ? ' · ' + unseen + ' new' : '') : 'Freeze view'}</button>
+          </div>
+          {focusedFinding && <div className="live-evidence-filter" role="status"><span><strong>{focusedFinding.title}</strong> · {evidenceStatus}{newEventCount > 0 ? ' · ' + newEventCount.toLocaleString() + ' new live events' : ''}</span><button type="button" onClick={clearFindingEvents}>Show live stream</button></div>}
+          <div className="live-table-scroll" role="region" aria-label="Latest live events" tabIndex={0}>
+            <table>
+              <thead><tr><th>Time</th><th>Type</th><th>Signal</th><th>Source → target</th><th>Result</th></tr></thead>
+              <tbody>{shown.length ? shown.map(({ event, sequence }, index) => <tr
+                key={sequence}
+                className={!frozen && recentBatch && sequence >= recentBatch.first && sequence <= recentBatch.last ? 'live-row-new' : ''}
+                style={{ animationDelay: Math.min(index, 6) * 55 + 'ms' }}
+                onClick={() => openDetail({ type: 'event', value: event })}
+                onKeyDown={key => { if (key.key === 'Enter' || key.key === ' ') { key.preventDefault(); openDetail({ type: 'event', value: event }) } }}
+                tabIndex={0}
+                aria-label={'Open full details for ' + activityLabel(event) + ' from ' + event.source}
+              >
+                <td>{formatTime(event.atMs)}</td>
+                <td><span className={'live-event-kind is-' + event.kind}>{event.kind === 'connection' ? 'TCP' : event.kind === 'network' ? 'FLOW' : event.kind.toUpperCase()}</span></td>
+                <td>
+                  <strong className="live-activity-name">{activityLabel(event)}</strong>
+                  {event.action && <small className="live-activity-request">{event.detail}</small>}
+                  {event.sqlInjectionSignal && <small className="live-activity-request">SQL injection pattern matched; values withheld</small>}
+                  {event.actor && <small className="live-activity-context">Actor · {event.actor}{event.actorRole ? ' · ' + event.actorRole : ''}{event.target ? ' → ' + event.target : ''}</small>}
+                  {!event.actor && event.sourceSensor && <small className="live-activity-context">{event.sourceSensor}</small>}
+                </td>
+                <td><span className="live-event-route"><strong>{event.source}</strong><i aria-hidden="true">→</i><span title={event.destinationIp || event.target || undefined}>{event.destinationIp || event.target || '—'}</span></span></td>
+                <td><div className="live-result-cell"><span className={'live-result ' + ((event.status ?? 0) >= 400 || (event.kind === 'icmp' && event.outcome === 'Blocked') ? 'is-error' : '')}>{resultLabel(event)}</span><span className="live-row-details" aria-hidden="true">›</span></div></td>
+              </tr>) : <tr><td colSpan={5} className="live-empty-cell">{focusedFinding && focusedEvents === null ? 'Loading archived evidence…' : focusedFinding ? 'No archived events are available for this finding.' : visible?.events.length ? 'No events match these filters.' : 'Waiting for traffic to the lab target.'}</td></tr>}</tbody>
+            </table>
+          </div>
+          {exportStatus && <p className="live-export-status" role="status">{exportStatus}</p>}
+        </section>
+        <aside className="live-panel live-findings-queue" aria-labelledby="findings-title">
+          <div className="live-workbench-heading"><div><span className="live-kicker">TRIAGE QUEUE · {openFindings} OPEN</span><h2 id="findings-title">Detection findings</h2></div><span>{filteredFindings.length} / {visible?.findings.length ?? 0}</span></div>
+          <div className="live-findings-toolbar">
+            <label className="live-search"><Icon name="search" size={17} /><input value={findingQuery} onChange={event => setFindingQuery(event.target.value)} placeholder="Search findings" aria-label="Search findings" /></label>
+            <select value={findingSeverity} onChange={event => setFindingSeverity(event.target.value)} aria-label="Filter finding severity"><option value="all">All severities</option><option value="high">High</option><option value="medium">Medium</option><option value="info">Info</option></select>
+            <select value={findingStatus} onChange={event => setFindingStatus(event.target.value)} aria-label="Filter triage status"><option value="all">All statuses</option><option value="new">New</option><option value="acknowledged">Acknowledged</option><option value="investigating">Investigating</option><option value="resolved">Resolved</option><option value="false_positive">False positive</option></select>
+          </div>
+          <p className="live-queue-hint">Select a finding to load its evidence beside the live stream. Use Review to update triage.</p>
+          {filteredFindings.length ? <div className="live-findings" role="list">{filteredFindings.map(finding => <article className={'live-finding-entry ' + (focusedFindingId === finding.id ? 'is-selected ' : '') + (!frozen && recentFindings[finding.id] ? 'is-recent' : '')} key={finding.id + ':' + finding.lastMs + ':' + finding.count} role="listitem">
+            <button className="live-finding" type="button" aria-pressed={focusedFindingId === finding.id} onClick={() => void showFindingEvents(finding)}><span className="live-finding-top"><span className={'live-severity ' + finding.severity.toLowerCase()}>{finding.severity}</span><span className="live-finding-state">{triageLabel(finding.triageStatus)}</span>{!frozen && recentFindings[finding.id] && <span className="live-finding-new">{recentFindings[finding.id]}</span>}</span><strong>{finding.title}</strong><small>{finding.source + ' · ' + finding.count + (finding.count === 1 ? ' occurrence' : ' occurrences')}</small><span className="live-finding-time">Latest {formatTime(finding.lastMs)}</span></button>
+            <button className="live-finding-triage" type="button" onClick={() => openDetail({ type: 'finding', value: finding })} aria-label={'Review triage for ' + finding.title}>Review</button>
+          </article>)}</div> : <div className="live-empty">{visible?.findings.length ? 'No findings match these filters.' : 'No findings yet. Detection results will appear here when lab traffic matches a rule.'}</div>}
+        </aside>
+      </section>}
+      {activeView === 'search' && <ArchiveSearch />}
+      {activeView === 'coverage' && <DetectionCoverage />}
+      {activeView === 'reports' && <Reports />}
+      {activeView === 'captures' && <Investigations activeSessionId={data?.sessionId ?? ''} totalEvents={data?.totalEvents ?? 0} archivedEvents={data?.archivedEvents ?? 0} archiveErrors={data?.archiveErrors ?? 0} />}
+      </div>
     </main>
     {detail && <div className="live-detail-backdrop" onClick={() => setDetail(null)}>
-      <aside className="live-detail" role="dialog" aria-modal="true" aria-label={detail.type === 'event' ? 'Event details' : 'Finding details'} onClick={event => event.stopPropagation()}>
-        <div className="live-detail-heading"><div><span className="live-kicker">{detail.type === 'event' ? 'EVENT DETAILS' : 'FINDING DETAILS'}</span><h2>{detail.type === 'event' ? activityLabel(detail.value) : detail.value.title}</h2></div><button ref={closeButton} type="button" onClick={() => setDetail(null)} aria-label="Close details"><Icon name="close" /></button></div>
-        {detail.type === 'event' ? <dl><dt>Observed at</dt><dd>{new Date(detail.value.atMs).toLocaleString()}</dd><dt>Observed source</dt><dd>{detail.value.source}</dd><dt>Captured by</dt><dd>{detail.value.sourceSensor || 'Docker container'}</dd><dt>Account / actor</dt><dd>{detail.value.actor || 'Unknown'}</dd><dt>Event code</dt><dd>{detail.value.action || '—'}</dd><dt>Target</dt><dd>{detail.value.target || '—'}</dd><dt>Outcome</dt><dd>{detail.value.outcome || '—'}</dd><dt>Reason</dt><dd>{detail.value.reason || '—'}</dd><dt>Protocol</dt><dd>{detail.value.kind === 'http' ? 'HTTP' : detail.value.kind === 'icmp' ? 'ICMP' : 'TCP'}</dd><dt>Request / connection</dt><dd>{detail.value.detail}</dd><dt>Destination port</dt><dd>{detail.value.kind === 'icmp' ? '—' : detail.value.port}</dd><dt>HTTP status</dt><dd>{detail.value.status ?? '—'}</dd><dt>User-Agent</dt><dd>{detail.value.userAgent || '—'}</dd></dl> : <><span className={'live-severity ' + detail.value.severity.toLowerCase()}>{detail.value.severity}</span><p className="live-detail-evidence">{detail.value.evidence}</p><dl><dt>Observed source</dt><dd>{detail.value.source}</dd><dt>Occurrences</dt><dd>{detail.value.count}</dd><dt>First observed</dt><dd>{new Date(detail.value.firstMs).toLocaleString()}</dd><dt>Latest observed</dt><dd>{new Date(detail.value.lastMs).toLocaleString()}</dd></dl></>}
-        {detail.type === 'finding' && <button className="live-evidence-action" type="button" onClick={() => { setFocusedFindingId(detail.value.id); setQuery(''); setKindFilter('all'); setResultFilter('all'); setDetail(null); window.setTimeout(() => streamPanel.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 0) }}>View related events ({detail.value.eventIds.length})</button>}
+      <aside ref={detailPanel} className="live-detail" role="dialog" aria-modal="true" aria-label={detail.type === 'event' ? 'Event details' : 'Finding details'} onClick={event => event.stopPropagation()}>
+        <div className="live-detail-heading"><div><span className="live-kicker">{detail.type === 'event' ? 'EVENT DETAILS' : 'FINDING DETAILS'}</span><h2>{detail.type === 'event' ? activityLabel(detail.value) : detail.value.title}</h2></div><div className="live-detail-actions">{detail.type === 'event' && <button className="live-detail-copy" type="button" onClick={() => void copyEventRecord(detail.value)} aria-live="polite">{detailCopyStatus || 'Copy event JSON'}</button>}<button ref={closeButton} type="button" onClick={() => setDetail(null)} aria-label="Close details"><Icon name="close" /></button></div></div>
+        {detail.type === 'event' ? <><dl>
+          <dt>Observed at</dt><dd>{new Date(detail.value.atMs).toLocaleString()}</dd>
+          <dt>Observed source</dt><dd>{detail.value.source}</dd>
+          {detail.value.destinationIp && <><dt>Destination IP</dt><dd>{detail.value.destinationIp}</dd></>}
+          <dt>Captured by</dt><dd>{detail.value.sourceSensor || 'Docker container'}</dd>
+          <dt>Account / actor</dt><dd>{detail.value.actor || 'Unknown'}{detail.value.actorRole ? ' · ' + detail.value.actorRole : ''}</dd>
+          <dt>Event sequence</dt><dd>{detail.value.sequence ?? '—'}</dd>
+          <dt>Capture session</dt><dd>{detail.value.monitorSessionId || '—'}</dd>
+          {detail.value.hostEventId !== undefined && <><dt>Windows event</dt><dd>{detail.value.hostEventId} · record {detail.value.hostRecordId ?? '—'} · {detail.value.hostChannel || 'host channel'}</dd></>}
+          <dt>Event code</dt><dd>{detail.value.action || '—'}</dd>
+          <dt>Target</dt><dd>{detail.value.target || '—'}</dd>
+          {detail.value.amountMinor !== undefined && <><dt>Transfer amount</dt><dd>{formatMoney(detail.value.amountMinor)}</dd></>}
+          {detail.value.recordCount !== undefined && <><dt>Exported rows</dt><dd>{detail.value.recordCount}</dd></>}
+          {detail.value.credentialPairRef && <><dt>Credential pair signal</dt><dd>Keyed, process-local HMAC fingerprint · {detail.value.credentialPairRef.slice(0, 8)}. Passwords and password hashes were not recorded.</dd></>}
+          {detail.value.requestDurationMs !== undefined && <><dt>Response time</dt><dd>{detail.value.requestDurationMs.toLocaleString()} ms</dd></>}
+          {detail.value.sqlInjectionSignal && <><dt>Payload signal</dt><dd>SQL injection pattern matched; form values withheld</dd></>}
+          {detail.value.dnsQuery && <><dt>DNS name / record</dt><dd>{detail.value.dnsQuery} · {detail.value.dnsType || 'type unknown'}</dd></>}
+          {detail.value.direction && <><dt>Flow direction</dt><dd>{detail.value.direction}</dd></>}
+          {detail.value.sourcePort !== undefined && <><dt>Source port</dt><dd>{detail.value.sourcePort}</dd></>}
+          {detail.value.bytesSent !== undefined && <><dt>Bytes sent</dt><dd>{detail.value.bytesSent.toLocaleString()}</dd></>}
+          {detail.value.bytesReceived !== undefined && <><dt>Bytes received</dt><dd>{detail.value.bytesReceived.toLocaleString()}</dd></>}
+          <dt>Outcome</dt><dd>{detail.value.outcome || '—'}</dd>
+          <dt>Reason</dt><dd>{detail.value.reason || '—'}</dd>
+          <dt>Protocol</dt><dd>{detail.value.protocol || (detail.value.kind === 'http' ? 'HTTP' : detail.value.kind === 'icmp' ? 'ICMP' : detail.value.kind === 'host' ? 'Windows host' : detail.value.kind === 'dns' ? 'DNS' : 'TCP')}</dd>
+          <dt>Request / connection</dt><dd>{detail.value.detail}</dd>
+          <dt>Destination port</dt><dd>{detail.value.kind === 'host' || detail.value.kind === 'icmp' ? '—' : detail.value.port || '—'}</dd>
+          <dt>HTTP status</dt><dd>{detail.value.status ?? '—'}</dd>
+          <dt>User-Agent</dt><dd>{detail.value.userAgent || '—'}</dd>
+          {detail.value.sessionRef && <><dt>Session fingerprint</dt><dd>Keyed correlation ID · {detail.value.sessionRef.slice(0, 8)}</dd></>}
+          {detail.value.sensorSequence !== undefined && <><dt>Sensor sequence</dt><dd>{detail.value.sensorSequence}{detail.value.sensorSessionId ? ' · ' + detail.value.sensorSessionId.slice(0, 8) : ''}</dd></>}
+          {detail.value.cookieAnomaly && <><dt>Cookie signal</dt><dd>Invalid session or unexpected privileged cookie; value withheld</dd></>}
+          {detail.value.roleChangeAttempt && <><dt>Role change signal</dt><dd>Role or privilege change parameter observed</dd></>}
+          {detail.value.receivedAtMs !== undefined && <><dt>Collector received</dt><dd>{new Date(detail.value.receivedAtMs).toLocaleString()}</dd></>}
+          {detail.value.serverTimeMs !== undefined && <><dt>Sensor timestamp</dt><dd>{new Date(detail.value.serverTimeMs).toLocaleString()}</dd></>}
+          {detail.value.sensorSequenceGaps !== undefined && <><dt>Sensor sequence gaps</dt><dd>{detail.value.sensorSequenceGaps}</dd></>}
+          {detail.value.eventsOutsideRetention !== undefined && <><dt>Events outside retention</dt><dd>{detail.value.eventsOutsideRetention}</dd></>}
+        </dl><details className="live-detail-raw"><summary>All captured fields <span>{Object.keys(detail.value).length}</span></summary><pre>{JSON.stringify(detail.value, null, 2)}</pre></details>
+        </> : <><span className={'live-severity ' + detail.value.severity.toLowerCase()}>{detail.value.severity}</span><p className="live-detail-evidence">{detail.value.evidence}</p><dl>{detail.value.techniqueName && <><dt>Technique / mapping</dt><dd>{detail.value.technique ? 'ATT&CK ' + detail.value.technique + ' · ' : ''}{detail.value.techniqueName}</dd></>}<dt>Observed source</dt><dd>{detail.value.source}</dd><dt>Occurrences</dt><dd>{detail.value.count}</dd><dt>First observed</dt><dd>{new Date(detail.value.firstMs).toLocaleString()}</dd><dt>Latest observed</dt><dd>{new Date(detail.value.lastMs).toLocaleString()}</dd></dl><FindingTriage key={detail.value.id} finding={detail.value} onSaved={triage => applyFindingUpdate({ ...detail.value, ...triage } as Finding)} /></>}
+        {detail.type === 'finding' && <button className="live-evidence-action" type="button" onClick={() => void showFindingEvents(detail.value)}>View related events ({detail.value.eventIds.length})</button>}
         <p className="live-detail-note">{detail.type === 'finding' ? 'Open related events to inspect the observations behind this finding.' : detail.value.sourceSensor ? 'The observed source was recorded by the named local sensor.' : 'Container-only observations may show a Docker gateway address.'}</p>
       </aside>
     </div>}
