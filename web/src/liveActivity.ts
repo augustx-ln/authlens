@@ -11,6 +11,43 @@ export type ActivityBucket = {
   findings: number
 }
 
+const actionLabels: Record<string, string> = {
+  login_page_view: 'Sign-in page viewed', login_failed: 'Failed sign-in', login_success: 'Successful sign-in',
+  csrf_validation_failed: 'CSRF token validation failed',
+  session_cookie_tampering: 'Possible session-cookie tampering', role_change_attempt: 'Privileged-role field attempt',
+  authentication_required: 'Sign-in required', account_overview_redirect: 'Account overview opened',
+  account_lookup_failed: 'Account lookup failed', statement_view: 'Statement viewed',
+  cross_account_read: 'Cross-account statement read', admin_dashboard_view: 'Admin workspace viewed',
+  authorization_denied: 'Access denied', page_not_found: 'Unknown page requested',
+  admin_export: 'Customer accounts exported', money_transfer: 'Money transfer posted',
+  transfer_rejected: 'Money transfer rejected', logout: 'Signed out',
+  unsupported_method: 'Unsupported method rejected', invalid_request: 'Invalid request rejected',
+  proxy_upstream_failure: 'Bank backend failed to respond',
+  proxy_request_rejected: 'Request rejected at VMnet8 proxy',
+  proxy_slow_response: 'Slow proxied HTTP transaction',
+  icmp_echo_request_blocked: 'Blocked ICMP echo request', icmp_echo_reply_blocked: 'Blocked ICMP echo reply',
+  icmp_echo_request_allowed: 'Allowed ICMP echo request', icmp_echo_reply_allowed: 'Allowed ICMP echo reply',
+  atomic_test_execution: 'Atomic Red Team test observed',
+  powershell_encoded_command: 'Encoded PowerShell command pattern',
+  powershell_download_cradle: 'PowerShell download cradle pattern',
+  powershell_defense_evasion: 'PowerShell Defender preference change',
+  powershell_log_clear: 'PowerShell event-log clearing pattern',
+  windows_account_created: 'Windows account created',
+  windows_privileged_group_member_added: 'Windows group membership changed',
+  windows_scheduled_task_created: 'Windows scheduled task created',
+  windows_log_cleared: 'Windows security log cleared',
+  windows_eventlog_disabled: 'Windows Event Log configuration changed',
+  network_flow: 'Network flow observed', dns_query: 'DNS query observed',
+  icmp_destination_unreachable_allowed: 'Allowed ICMP destination unreachable',
+  icmp_time_exceeded_allowed: 'Allowed ICMP time exceeded', icmp_packet_allowed: 'Allowed ICMP packet',
+  icmp_destination_unreachable_blocked: 'Blocked ICMP destination unreachable',
+  icmp_time_exceeded_blocked: 'Blocked ICMP time exceeded', icmp_packet_blocked: 'Blocked ICMP packet',
+}
+
+export function activityLabel(event: { action?: string; detail: string }) {
+  return event.action ? actionLabels[event.action] ?? event.action : event.detail
+}
+
 export function activityBuckets(
   events: { atMs: number; kind: 'http' | 'connection' | 'icmp' | 'host' | 'network' | 'dns' }[],
   findings: { lastMs: number }[],

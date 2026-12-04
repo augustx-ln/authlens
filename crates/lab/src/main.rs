@@ -1,6 +1,6 @@
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, Path, Query, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, HeaderValue, Request, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -239,6 +239,7 @@ struct EventPageQuery {
     query: Option<String>,
     from_ms: Option<u64>,
     to_ms: Option<u64>,
+    #[serde(default)]
     all_sessions: bool,
 }
 
@@ -247,6 +248,63 @@ struct EventPageQuery {
 struct EventPage {
     events: Vec<Event>,
     has_more: bool,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HuntFilters {
+    query: String,
+    kind: String,
+    source: String,
+    destination: String,
+    from_ms: Option<u64>,
+    to_ms: Option<u64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Hunt {
+    id: String,
+    title: String,
+    hypothesis: String,
+    filters: HuntFilters,
+    created_at_ms: u64,
+    updated_at_ms: u64,
+    assessment: String,
+    conclusion: String,
+    reviewed_at_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveHunt {
+    title: String,
+    hypothesis: String,
+    filters: HuntFilters,
+}
+
+#[derive(Deserialize)]
+struct UpdateHuntReview {
+    assessment: String,
+    conclusion: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveBookmark {
+    sequence: u64,
+    session_id: String,
+    note: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HuntBookmark {
+    sequence: u64,
+    session_id: String,
+    note: String,
+    created_at_ms: u64,
+    event: Event,
 }
 
 #[derive(Serialize)]
@@ -281,6 +339,77 @@ struct OperationalHealth {
     assets: Vec<ObservedAsset>,
     archive_errors: u64,
     active_session_id: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EndpointSoftware {
+    name: String,
+    version: String,
+    publisher: String,
+    source: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PostureCheck {
+    key: String,
+    title: String,
+    status: String,
+    severity: String,
+    observed: String,
+    expected: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EndpointInventory {
+    endpoint_id: String,
+    hostname: String,
+    os_name: String,
+    os_version: String,
+    os_build: String,
+    observed_at_ms: u64,
+    installed_apps: Vec<EndpointSoftware>,
+    checks: Vec<PostureCheck>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExposureVulnerability {
+    id: String,
+    aliases: Vec<String>,
+    summary: String,
+    severity: String,
+    cvss: Option<f32>,
+    fixed_version: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExposurePackage {
+    name: String,
+    version: String,
+    ecosystem: String,
+    source_file: String,
+    vulnerabilities: Vec<ExposureVulnerability>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExposureScan {
+    scan_id: String,
+    endpoint_id: Option<String>,
+    scanned_at_ms: u64,
+    package_count: u64,
+    packages: Vec<ExposurePackage>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EndpointExposure {
+    inventories: Vec<EndpointInventory>,
+    scans: Vec<ExposureScan>,
 }
 
 #[derive(Serialize)]
@@ -1165,6 +1294,27 @@ impl LabState {
                 created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
                 event_count INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS hunts (
+                id TEXT PRIMARY KEY, title TEXT NOT NULL, hypothesis TEXT NOT NULL,
+                filters_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS hunt_bookmarks (
+                hunt_id TEXT NOT NULL, sequence INTEGER NOT NULL, session_id TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '', created_at_ms INTEGER NOT NULL,
+                PRIMARY KEY(hunt_id, sequence)
+            );
+            CREATE TABLE IF NOT EXISTS hunt_reviews (
+                hunt_id TEXT PRIMARY KEY, assessment TEXT NOT NULL,
+                conclusion TEXT NOT NULL, reviewed_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS endpoint_inventory (
+                endpoint_id TEXT PRIMARY KEY, observed_at_ms INTEGER NOT NULL, json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS exposure_scans (
+                scan_id TEXT PRIMARY KEY, endpoint_id TEXT NOT NULL DEFAULT '',
+                scanned_at_ms INTEGER NOT NULL, json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS exposure_scans_time ON exposure_scans(scanned_at_ms DESC);
             CREATE INDEX IF NOT EXISTS events_session_sequence ON events(json_extract(json, '$.monitorSessionId'), sequence);
             CREATE INDEX IF NOT EXISTS events_source_sequence ON events(json_extract(json, '$.source'), sequence);
             CREATE INDEX IF NOT EXISTS events_kind_sequence ON events(json_extract(json, '$.kind'), sequence);
@@ -2695,7 +2845,23 @@ impl LabState {
             AND (?6 IS NULL OR json_extract(json, '$.destinationIp') = ?6)
             AND (?7 IS NULL OR json_extract(json, '$.atMs') >= ?7)
             AND (?8 IS NULL OR json_extract(json, '$.atMs') <= ?8)
-            AND (?9 IS NULL OR instr(lower(json), lower(?9)) > 0)
+            AND (?9 IS NULL OR (
+                instr(lower(coalesce(json_extract(json, '$.detail'), '')), lower(?9)) > 0 OR
+                instr(lower(coalesce(json_extract(json, '$.action'), '')), lower(?9)) > 0 OR
+                instr(lower(coalesce(json_extract(json, '$.actor'), '')), lower(?9)) > 0 OR
+                instr(lower(coalesce(json_extract(json, '$.actorRole'), '')), lower(?9)) > 0 OR
+                instr(lower(coalesce(json_extract(json, '$.target'), '')), lower(?9)) > 0 OR
+                instr(lower(coalesce(json_extract(json, '$.outcome'), '')), lower(?9)) > 0 OR
+                instr(lower(coalesce(json_extract(json, '$.reason'), '')), lower(?9)) > 0 OR
+                instr(lower(coalesce(json_extract(json, '$.source'), '')), lower(?9)) > 0 OR
+                instr(lower(coalesce(json_extract(json, '$.destinationIp'), '')), lower(?9)) > 0 OR
+                instr(lower(coalesce(json_extract(json, '$.protocol'), '')), lower(?9)) > 0 OR
+                instr(lower(coalesce(json_extract(json, '$.sourceSensor'), '')), lower(?9)) > 0 OR
+                instr(lower(coalesce(json_extract(json, '$.userAgent'), '')), lower(?9)) > 0 OR
+                instr(lower(coalesce(json_extract(json, '$.dnsQuery'), '')), lower(?9)) > 0 OR
+                instr(lower(coalesce(json_extract(json, '$.hostChannel'), '')), lower(?9)) > 0 OR
+                instr(lower(coalesce(json_extract(json, '$.sessionRef'), '')), lower(?9)) > 0
+            ))
             ORDER BY sequence DESC LIMIT ?10",
             )
             .map_err(io::Error::other)?;
@@ -2754,6 +2920,177 @@ impl LabState {
             }
         }
         Ok(events)
+    }
+
+    fn hunts(&self) -> io::Result<Vec<Hunt>> {
+        let archive = self.archive.as_ref().ok_or_else(|| io::Error::other("archive unavailable"))?;
+        let mut statement = archive.prepare(
+            "SELECT h.id,h.title,h.hypothesis,h.filters_json,h.created_at_ms,h.updated_at_ms,
+                    coalesce(r.assessment,'unreviewed'),coalesce(r.conclusion,''),r.reviewed_at_ms
+             FROM hunts h LEFT JOIN hunt_reviews r ON r.hunt_id=h.id ORDER BY h.updated_at_ms DESC"
+        ).map_err(io::Error::other)?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?, row.get::<_, u64>(4)?, row.get::<_, u64>(5)?,
+                row.get::<_, String>(6)?, row.get::<_, String>(7)?, row.get::<_, Option<u64>>(8)?))
+        }).map_err(io::Error::other)?;
+        let mut hunts = Vec::new();
+        for row in rows {
+            let (id, title, hypothesis, filters_json, created_at_ms, updated_at_ms,
+                assessment, conclusion, reviewed_at_ms) = row.map_err(io::Error::other)?;
+            hunts.push(Hunt {
+                id, title, hypothesis,
+                filters: serde_json::from_str(&filters_json).map_err(io::Error::other)?,
+                created_at_ms, updated_at_ms, assessment, conclusion, reviewed_at_ms,
+            });
+        }
+        Ok(hunts)
+    }
+
+    fn save_hunt(&mut self, id: Option<&str>, input: SaveHunt) -> io::Result<Hunt> {
+        let title = input.title.trim();
+        let hypothesis = input.hypothesis.trim();
+        let filters = &input.filters;
+        if title.is_empty() || title.len() > 120 || hypothesis.is_empty() || hypothesis.len() > 1000
+            || filters.query.len() > 200 || filters.source.len() > 64
+            || filters.destination.len() > 64
+            || !matches!(filters.kind.as_str(), "all" | "http" | "connection" | "network" | "dns" | "icmp" | "host")
+            || matches!((filters.from_ms, filters.to_ms), (Some(from), Some(to)) if from > to)
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid hunt fields"));
+        }
+        let filters_json = serde_json::to_string(filters).map_err(io::Error::other)?;
+        let now = now_ms();
+        let reset_review = if let Some(existing_id) = id {
+            let existing = self.hunts()?.into_iter().find(|hunt| hunt.id == existing_id)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "hunt not found"))?;
+            existing.hypothesis != hypothesis || existing.filters != *filters
+        } else { false };
+        let id = id.map(str::to_owned).unwrap_or_else(new_session_id);
+        if id.len() > 128 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid hunt ID"));
+        }
+        let archive = self.archive.as_mut().ok_or_else(|| io::Error::other("archive unavailable"))?;
+        if archive.execute(
+            "INSERT INTO hunts (id,title,hypothesis,filters_json,created_at_ms,updated_at_ms)
+             VALUES (?1,?2,?3,?4,?5,?5)
+             ON CONFLICT(id) DO UPDATE SET title=excluded.title,hypothesis=excluded.hypothesis,
+               filters_json=excluded.filters_json,updated_at_ms=excluded.updated_at_ms",
+            params![id, title, hypothesis, filters_json, now],
+        ).map_err(io::Error::other)? == 0 {
+            return Err(io::Error::other("hunt was not saved"));
+        }
+        if reset_review {
+            archive.execute("DELETE FROM hunt_reviews WHERE hunt_id=?1", [&id])
+                .map_err(io::Error::other)?;
+        }
+        self.hunts()?.into_iter().find(|hunt| hunt.id == id)
+            .ok_or_else(|| io::Error::other("saved hunt not found"))
+    }
+
+    fn delete_hunt(&mut self, id: &str) -> io::Result<()> {
+        let archive = self.archive.as_mut().ok_or_else(|| io::Error::other("archive unavailable"))?;
+        let transaction = archive.transaction().map_err(io::Error::other)?;
+        transaction.execute("DELETE FROM hunt_bookmarks WHERE hunt_id=?1", [id]).map_err(io::Error::other)?;
+        transaction.execute("DELETE FROM hunt_reviews WHERE hunt_id=?1", [id]).map_err(io::Error::other)?;
+        if transaction.execute("DELETE FROM hunts WHERE id=?1", [id]).map_err(io::Error::other)? == 0 {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "hunt not found"));
+        }
+        transaction.commit().map_err(io::Error::other)
+    }
+
+    fn update_hunt_review(&mut self, id: &str, input: UpdateHuntReview) -> io::Result<Hunt> {
+        if !matches!(input.assessment.as_str(), "unreviewed" | "supported" | "not_supported" | "inconclusive")
+            || input.conclusion.len() > 4000
+            || (input.assessment != "unreviewed" && input.conclusion.trim().is_empty())
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid hunt assessment or conclusion"));
+        }
+        let archive = self.archive.as_mut().ok_or_else(|| io::Error::other("archive unavailable"))?;
+        let exists: bool = archive.query_row("SELECT EXISTS(SELECT 1 FROM hunts WHERE id=?1)", [id], |row| row.get(0)).map_err(io::Error::other)?;
+        if !exists { return Err(io::Error::new(io::ErrorKind::NotFound, "hunt not found")); }
+        if input.assessment == "supported" {
+            let bookmarks: u64 = archive.query_row("SELECT COUNT(*) FROM hunt_bookmarks WHERE hunt_id=?1", [id], |row| row.get(0)).map_err(io::Error::other)?;
+            if bookmarks == 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "Bookmark supporting evidence before marking the hypothesis supported"));
+            }
+        }
+        archive.execute(
+            "INSERT INTO hunt_reviews (hunt_id,assessment,conclusion,reviewed_at_ms) VALUES (?1,?2,?3,?4)
+             ON CONFLICT(hunt_id) DO UPDATE SET assessment=excluded.assessment,
+               conclusion=excluded.conclusion,reviewed_at_ms=excluded.reviewed_at_ms",
+            params![id, input.assessment, input.conclusion.trim(), now_ms()],
+        ).map_err(io::Error::other)?;
+        self.hunts()?.into_iter().find(|hunt| hunt.id == id)
+            .ok_or_else(|| io::Error::other("reviewed hunt not found"))
+    }
+
+    fn hunt_bookmarks(&self, hunt_id: &str) -> io::Result<Vec<HuntBookmark>> {
+        self.flush_archive()?;
+        let archive = self.archive.as_ref().ok_or_else(|| io::Error::other("archive unavailable"))?;
+        let exists: bool = archive.query_row("SELECT EXISTS(SELECT 1 FROM hunts WHERE id=?1)", [hunt_id], |row| row.get(0)).map_err(io::Error::other)?;
+        if !exists { return Err(io::Error::new(io::ErrorKind::NotFound, "hunt not found")); }
+        let mut statement = archive.prepare(
+            "SELECT b.sequence,b.session_id,b.note,b.created_at_ms,e.json FROM hunt_bookmarks b
+             JOIN events e ON e.sequence=b.sequence WHERE b.hunt_id=?1 ORDER BY b.sequence DESC"
+        ).map_err(io::Error::other)?;
+        let rows = statement.query_map([hunt_id], |row| {
+            Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
+                row.get::<_, u64>(3)?, row.get::<_, String>(4)?))
+        }).map_err(io::Error::other)?;
+        let mut bookmarks = Vec::new();
+        for row in rows {
+            let (sequence, session_id, note, created_at_ms, event_json) = row.map_err(io::Error::other)?;
+            bookmarks.push(HuntBookmark {
+                sequence, session_id, note, created_at_ms,
+                event: serde_json::from_str(&event_json).map_err(io::Error::other)?,
+            });
+        }
+        Ok(bookmarks)
+    }
+
+    fn save_hunt_bookmark(&mut self, hunt_id: &str, input: SaveBookmark) -> io::Result<HuntBookmark> {
+        if input.sequence == 0 || input.session_id.is_empty() || input.session_id.len() > 128 || input.note.len() > 2000 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid bookmark"));
+        }
+        self.flush_archive()?;
+        let archive = self.archive.as_mut().ok_or_else(|| io::Error::other("archive unavailable"))?;
+        let exists: bool = archive.query_row("SELECT EXISTS(SELECT 1 FROM hunts WHERE id=?1)", [hunt_id], |row| row.get(0)).map_err(io::Error::other)?;
+        if !exists { return Err(io::Error::new(io::ErrorKind::NotFound, "hunt not found")); }
+        let event_json: Option<String> = archive.query_row(
+            "SELECT json FROM events WHERE sequence=?1 AND json_extract(json,'$.monitorSessionId')=?2",
+            params![input.sequence, input.session_id], |row| row.get(0)
+        ).optional().map_err(io::Error::other)?;
+        let event_json = event_json.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "event not found"))?;
+        archive.execute(
+            "INSERT INTO hunt_bookmarks (hunt_id,sequence,session_id,note,created_at_ms) VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(hunt_id,sequence) DO UPDATE SET note=excluded.note",
+            params![hunt_id, input.sequence, input.session_id, input.note.trim(), now_ms()]
+        ).map_err(io::Error::other)?;
+        let created_at_ms: u64 = archive.query_row(
+            "SELECT created_at_ms FROM hunt_bookmarks WHERE hunt_id=?1 AND sequence=?2",
+            params![hunt_id, input.sequence], |row| row.get(0)
+        ).map_err(io::Error::other)?;
+        Ok(HuntBookmark {
+            sequence: input.sequence, session_id: input.session_id, note: input.note.trim().to_owned(),
+            created_at_ms, event: serde_json::from_str(&event_json).map_err(io::Error::other)?,
+        })
+    }
+
+    fn delete_hunt_bookmark(&mut self, hunt_id: &str, sequence: u64) -> io::Result<()> {
+        let archive = self.archive.as_mut().ok_or_else(|| io::Error::other("archive unavailable"))?;
+        if archive.execute(
+            "DELETE FROM hunt_bookmarks WHERE hunt_id=?1 AND sequence=?2", params![hunt_id, sequence]
+        ).map_err(io::Error::other)? == 0 {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "bookmark not found"));
+        }
+        archive.execute(
+            "UPDATE hunt_reviews SET assessment='unreviewed', reviewed_at_ms=?2
+             WHERE hunt_id=?1 AND assessment='supported'
+               AND NOT EXISTS(SELECT 1 FROM hunt_bookmarks WHERE hunt_id=?1)",
+            params![hunt_id, now_ms()],
+        ).map_err(io::Error::other)?;
+        Ok(())
     }
 
     fn findings_in_range(
@@ -3268,6 +3605,13 @@ impl LabState {
             .as_mut()
             .ok_or_else(|| io::Error::other("archive unavailable"))?;
         let transaction = archive.transaction().map_err(io::Error::other)?;
+        transaction.execute("DELETE FROM hunt_bookmarks WHERE session_id=?1", [id]).map_err(io::Error::other)?;
+        transaction.execute(
+            "UPDATE hunt_reviews SET assessment='unreviewed', reviewed_at_ms=?1
+             WHERE assessment='supported' AND NOT EXISTS(
+               SELECT 1 FROM hunt_bookmarks WHERE hunt_id=hunt_reviews.hunt_id)",
+            [now_ms()],
+        ).map_err(io::Error::other)?;
         transaction
             .execute(
                 "DELETE FROM events WHERE json_extract(json,'$.monitorSessionId')=?1",
@@ -3474,6 +3818,61 @@ fn account_id(detail: &str) -> Option<u64> {
     id.parse().ok()
 }
 
+impl LabState {
+    fn endpoint_exposure(&self) -> io::Result<EndpointExposure> {
+        let archive = self.archive.as_ref().ok_or_else(|| io::Error::other("archive unavailable"))?;
+        let inventories = {
+            let mut statement = archive.prepare(
+                "SELECT json FROM endpoint_inventory ORDER BY observed_at_ms DESC LIMIT 200",
+            ).map_err(io::Error::other)?;
+            statement.query_map([], |row| row.get::<_, String>(0))
+                .map_err(io::Error::other)?
+                .map(|row| row.map_err(io::Error::other)
+                    .and_then(|json| serde_json::from_str(&json).map_err(io::Error::other)))
+                .collect::<Result<Vec<EndpointInventory>, io::Error>>()?
+        };
+        let scans = {
+            let mut statement = archive.prepare(
+                "SELECT json FROM exposure_scans ORDER BY scanned_at_ms DESC LIMIT 50",
+            ).map_err(io::Error::other)?;
+            statement.query_map([], |row| row.get::<_, String>(0))
+                .map_err(io::Error::other)?
+                .map(|row| row.map_err(io::Error::other)
+                    .and_then(|json| serde_json::from_str(&json).map_err(io::Error::other)))
+                .collect::<Result<Vec<ExposureScan>, io::Error>>()?
+        };
+        Ok(EndpointExposure { inventories, scans })
+    }
+
+    fn save_endpoint_inventory(&mut self, inventory: EndpointInventory) -> io::Result<()> {
+        let json = serde_json::to_string(&inventory).map_err(io::Error::other)?;
+        self.archive.as_ref().ok_or_else(|| io::Error::other("archive unavailable"))?
+            .execute(
+                "INSERT INTO endpoint_inventory (endpoint_id, observed_at_ms, json) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(endpoint_id) DO UPDATE SET observed_at_ms = excluded.observed_at_ms, json = excluded.json
+                 WHERE excluded.observed_at_ms >= endpoint_inventory.observed_at_ms",
+                params![inventory.endpoint_id, inventory.observed_at_ms, json],
+            ).map_err(io::Error::other)?;
+        Ok(())
+    }
+
+    fn save_exposure_scan(&mut self, scan: ExposureScan) -> io::Result<()> {
+        let json = serde_json::to_string(&scan).map_err(io::Error::other)?;
+        let archive = self.archive.as_ref().ok_or_else(|| io::Error::other("archive unavailable"))?;
+        archive.execute(
+            "INSERT OR REPLACE INTO exposure_scans (scan_id, endpoint_id, scanned_at_ms, json) VALUES (?1, ?2, ?3, ?4)",
+            params![scan.scan_id, scan.endpoint_id.as_deref().unwrap_or(""), scan.scanned_at_ms, json],
+        ).map_err(io::Error::other)?;
+        archive.execute(
+            "DELETE FROM exposure_scans WHERE scan_id IN (
+                SELECT scan_id FROM exposure_scans ORDER BY scanned_at_ms DESC LIMIT -1 OFFSET 50
+            )",
+            [],
+        ).map_err(io::Error::other)?;
+        Ok(())
+    }
+}
+
 async fn snapshot(State(state): State<Shared>) -> impl IntoResponse {
     let data = state.lock().expect("lab state mutex poisoned").snapshot();
     (
@@ -3490,6 +3889,101 @@ fn storage_error(error: io::Error) -> (StatusCode, String) {
         StatusCode::INTERNAL_SERVER_ERROR,
         "Archive operation failed".to_owned(),
     )
+}
+
+fn valid_exposure_text(value: &str, max: usize) -> bool {
+    !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
+}
+
+fn valid_exposure_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 80
+        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+}
+
+fn validate_endpoint_inventory(input: &EndpointInventory) -> bool {
+    valid_hex(&input.endpoint_id, 24)
+        && valid_exposure_text(&input.hostname, 128)
+        && valid_exposure_text(&input.os_name, 180)
+        && valid_exposure_text(&input.os_version, 80)
+        && valid_exposure_text(&input.os_build, 40)
+        && input.observed_at_ms > 0
+        && input.observed_at_ms <= now_ms().saturating_add(300_000)
+        && input.installed_apps.len() <= 2_000
+        && input.checks.len() <= 64
+        && input.installed_apps.iter().all(|app| {
+            valid_exposure_text(&app.name, 180)
+                && app.version.len() <= 100
+                && !app.version.chars().any(char::is_control)
+                && app.publisher.len() <= 180
+                && !app.publisher.chars().any(char::is_control)
+                && valid_exposure_text(&app.source, 48)
+        })
+        && input.checks.iter().all(|check| {
+            valid_exposure_id(&check.key)
+                && valid_exposure_text(&check.title, 120)
+                && matches!(check.status.as_str(), "pass" | "review" | "unknown")
+                && matches!(check.severity.as_str(), "High" | "Medium" | "Info")
+                && check.observed.len() <= 300
+                && !check.observed.chars().any(char::is_control)
+                && valid_exposure_text(&check.expected, 240)
+        })
+}
+
+fn validate_exposure_scan(scan: &ExposureScan) -> bool {
+    valid_exposure_id(&scan.scan_id)
+        && scan.endpoint_id.as_deref().is_none_or(|id| valid_hex(id, 24))
+        && scan.scanned_at_ms > 0
+        && scan.scanned_at_ms <= now_ms().saturating_add(300_000)
+        && scan.package_count as usize == scan.packages.len()
+        && scan.packages.len() <= 50_000
+        && scan.packages.iter().all(|package| {
+            valid_exposure_text(&package.name, 300)
+                && valid_exposure_text(&package.version, 120)
+                && valid_exposure_text(&package.ecosystem, 80)
+                && package.source_file.len() <= 180
+                && !package.source_file.contains(['/', '\\', ':'])
+                && package.vulnerabilities.len() <= 500
+                && package.vulnerabilities.iter().all(|vulnerability| {
+                    valid_exposure_id(&vulnerability.id)
+                        && vulnerability.aliases.len() <= 24
+                        && vulnerability.aliases.iter().all(|alias| valid_exposure_id(alias))
+                        && vulnerability.summary.len() <= 3_000
+                        && !vulnerability.summary.chars().any(char::is_control)
+                        && matches!(vulnerability.severity.as_str(), "Critical" | "High" | "Medium" | "Low" | "Unrated")
+                        && vulnerability.cvss.is_none_or(|score| score.is_finite() && (0.0..=10.0).contains(&score))
+                        && vulnerability.fixed_version.as_deref().is_none_or(|version| version.len() <= 120 && !version.chars().any(char::is_control))
+                })
+        })
+}
+
+async fn endpoint_exposure(State(state): State<Shared>) -> ApiResult<EndpointExposure> {
+    state.lock().expect("lab state mutex poisoned").endpoint_exposure()
+        .map(Json).map_err(storage_error)
+}
+
+async fn ingest_endpoint_inventory(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(input): Json<EndpointInventory>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    require_token(&headers).map_err(|status| (status, "Endpoint inventory authentication failed".to_owned()))?;
+    if !validate_endpoint_inventory(&input) {
+        return Err((StatusCode::BAD_REQUEST, "Endpoint inventory failed validation".to_owned()));
+    }
+    state.lock().expect("lab state mutex poisoned").save_endpoint_inventory(input)
+        .map(|_| StatusCode::NO_CONTENT).map_err(storage_error)
+}
+
+async fn import_exposure_scan(
+    State(state): State<Shared>,
+    Json(input): Json<ExposureScan>,
+) -> ApiResult<ExposureScan> {
+    if !validate_exposure_scan(&input) {
+        return Err((StatusCode::BAD_REQUEST, "Vulnerability scan report failed validation".to_owned()));
+    }
+    state.lock().expect("lab state mutex poisoned").save_exposure_scan(input.clone())
+        .map(|_| Json(input)).map_err(storage_error)
 }
 
 async fn archive_events(
@@ -3522,6 +4016,46 @@ async fn archive_events(
         .event_page(query)
         .map(Json)
         .map_err(storage_error)
+}
+
+fn hunt_error(error: io::Error) -> (StatusCode, String) {
+    match error.kind() {
+        io::ErrorKind::InvalidInput => (StatusCode::BAD_REQUEST, error.to_string()),
+        io::ErrorKind::NotFound => (StatusCode::NOT_FOUND, error.to_string()),
+        _ => storage_error(error),
+    }
+}
+
+async fn list_hunts(State(state): State<Shared>) -> ApiResult<Vec<Hunt>> {
+    state.lock().expect("lab state mutex poisoned").hunts().map(Json).map_err(hunt_error)
+}
+
+async fn create_hunt(State(state): State<Shared>, Json(input): Json<SaveHunt>) -> ApiResult<Hunt> {
+    state.lock().expect("lab state mutex poisoned").save_hunt(None, input).map(Json).map_err(hunt_error)
+}
+
+async fn update_hunt(State(state): State<Shared>, Path(id): Path<String>, Json(input): Json<SaveHunt>) -> ApiResult<Hunt> {
+    state.lock().expect("lab state mutex poisoned").save_hunt(Some(&id), input).map(Json).map_err(hunt_error)
+}
+
+async fn remove_hunt(State(state): State<Shared>, Path(id): Path<String>) -> Result<StatusCode, (StatusCode, String)> {
+    state.lock().expect("lab state mutex poisoned").delete_hunt(&id).map(|_| StatusCode::NO_CONTENT).map_err(hunt_error)
+}
+
+async fn review_hunt(State(state): State<Shared>, Path(id): Path<String>, Json(input): Json<UpdateHuntReview>) -> ApiResult<Hunt> {
+    state.lock().expect("lab state mutex poisoned").update_hunt_review(&id, input).map(Json).map_err(hunt_error)
+}
+
+async fn list_hunt_bookmarks(State(state): State<Shared>, Path(id): Path<String>) -> ApiResult<Vec<HuntBookmark>> {
+    state.lock().expect("lab state mutex poisoned").hunt_bookmarks(&id).map(Json).map_err(hunt_error)
+}
+
+async fn create_hunt_bookmark(State(state): State<Shared>, Path(id): Path<String>, Json(input): Json<SaveBookmark>) -> ApiResult<HuntBookmark> {
+    state.lock().expect("lab state mutex poisoned").save_hunt_bookmark(&id, input).map(Json).map_err(hunt_error)
+}
+
+async fn remove_hunt_bookmark(State(state): State<Shared>, Path((id, sequence)): Path<(String, u64)>) -> Result<StatusCode, (StatusCode, String)> {
+    state.lock().expect("lab state mutex poisoned").delete_hunt_bookmark(&id, sequence).map(|_| StatusCode::NO_CONTENT).map_err(hunt_error)
 }
 
 async fn archived_evidence(
@@ -3876,11 +4410,19 @@ async fn main() -> std::io::Result<()> {
     let monitor = Router::new()
         .route("/api/live", get(snapshot))
         .route("/api/events", get(archive_events))
+        .route("/api/hunts", get(list_hunts).post(create_hunt))
+        .route("/api/hunts/{id}", patch(update_hunt).delete(remove_hunt))
+        .route("/api/hunts/{id}/review", patch(review_hunt))
+        .route("/api/hunts/{id}/bookmarks", get(list_hunt_bookmarks).post(create_hunt_bookmark))
+        .route("/api/hunts/{id}/bookmarks/{sequence}", axum::routing::delete(remove_hunt_bookmark))
         .route("/api/events/by-sequence", post(archived_evidence))
         .route("/api/findings/{id}", patch(update_finding_triage))
         .route("/api/rules", get(list_rules))
         .route("/api/rules/{key}", patch(update_rule_config))
         .route("/api/health", get(operational_health))
+        .route("/api/exposure", get(endpoint_exposure))
+        .route("/api/exposure/inventory", post(ingest_endpoint_inventory))
+        .route("/api/exposure/scans", post(import_exposure_scan).layer(DefaultBodyLimit::max(6 * 1024 * 1024)))
         .route("/api/reports/{id}", get(capture_report))
         .route(
             "/api/capture-sessions",
@@ -4171,6 +4713,88 @@ mod tests {
         lab.record(ping);
         assert_eq!(lab.events.len(), 1);
         assert!(lab.findings.is_empty());
+    }
+
+    #[test]
+    fn saved_hunt_bookmarks_survive_restart_and_capture_deletion() {
+        let path = std::env::temp_dir().join(format!(
+            "authlens-hunts-{}.sqlite3",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let mut lab = LabState::load(path.clone()).unwrap();
+        let session_id = lab.session_id.clone();
+        lab.record(event(1_000, "192.0.2.10", "http", "GET /admin", 8080, Some(403)));
+        let hunt = lab.save_hunt(None, SaveHunt {
+            title: "Admin access".into(), hypothesis: "Repeated boundary probes".into(),
+            filters: HuntFilters { query: "admin".into(), kind: "http".into(),
+                source: "192.0.2.10".into(), destination: String::new(),
+                from_ms: None, to_ms: None },
+        }).unwrap();
+        assert!(lab.update_hunt_review(&hunt.id, UpdateHuntReview {
+            assessment: "supported".into(), conclusion: "Boundary probe observed".into(),
+        }).is_err());
+        assert!(lab.save_hunt_bookmark(&hunt.id, SaveBookmark {
+            sequence: 1, session_id: "wrong-capture".into(), note: String::new(),
+        }).is_err());
+        lab.save_hunt_bookmark(&hunt.id, SaveBookmark {
+            sequence: 1, session_id: session_id.clone(), note: "Check access policy".into(),
+        }).unwrap();
+        lab.save_hunt_bookmark(&hunt.id, SaveBookmark {
+            sequence: 1, session_id: session_id.clone(), note: "Confirmed denial".into(),
+        }).unwrap();
+        assert_eq!(lab.hunt_bookmarks(&hunt.id).unwrap().len(), 1);
+        let reviewed = lab.update_hunt_review(&hunt.id, UpdateHuntReview {
+            assessment: "supported".into(), conclusion: "Boundary probe observed".into(),
+        }).unwrap();
+        assert_eq!(reviewed.assessment, "supported");
+        drop(lab);
+        let mut restored = LabState::load(path.clone()).unwrap();
+        assert_eq!(restored.hunts().unwrap()[0].title, "Admin access");
+        assert_eq!(restored.hunt_bookmarks(&hunt.id).unwrap()[0].note, "Confirmed denial");
+        assert_eq!(restored.hunts().unwrap()[0].conclusion, "Boundary probe observed");
+        let revised = restored.save_hunt(Some(&hunt.id), SaveHunt {
+            title: "Admin access".into(), hypothesis: "Different boundary probe".into(),
+            filters: hunt.filters.clone(),
+        }).unwrap();
+        assert_eq!(revised.assessment, "unreviewed");
+        assert_eq!(restored.hunt_bookmarks(&hunt.id).unwrap().len(), 1);
+        restored.create_capture_session().unwrap();
+        assert!(!restored.delete_capture_session(&session_id).unwrap());
+        assert!(restored.hunt_bookmarks(&hunt.id).unwrap().is_empty());
+        assert_eq!(restored.hunts().unwrap()[0].assessment, "unreviewed");
+        drop(restored);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn archive_text_search_matches_visible_fields_not_json_keys() {
+        let path = std::env::temp_dir().join(format!(
+            "authlens-search-fields-{}.sqlite3",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let mut lab = LabState::load(path.clone()).unwrap();
+        let mut admin = event(1_000, "192.0.2.10", "http", "POST /login", 8080, Some(302));
+        admin.actor = Some("admin".into());
+        lab.record(admin);
+        let matching = lab.event_page(EventPageQuery {
+            query: Some("admin".into()), all_sessions: true, ..EventPageQuery::default()
+        }).unwrap();
+        assert_eq!(matching.events.len(), 1);
+        let not_a_field = lab.event_page(EventPageQuery {
+            query: Some("monitorSessionId".into()), all_sessions: true, ..EventPageQuery::default()
+        }).unwrap();
+        assert!(not_a_field.events.is_empty());
+        drop(lab);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn archive_query_defaults_to_current_capture() {
+        let query: EventPageQuery = serde_json::from_str(
+            r#"{"sessionId":"capture","limit":200}"#,
+        ).unwrap();
+        assert_eq!(query.session_id.as_deref(), Some("capture"));
+        assert!(!query.all_sessions);
     }
 
     #[test]

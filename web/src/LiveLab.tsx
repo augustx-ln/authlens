@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
-import { activityBuckets } from './liveActivity.ts'
+import { activityBuckets, activityLabel } from './liveActivity.ts'
 import ArchiveSearch from './ArchiveSearch.tsx'
 import DetectionCoverage from './DetectionCoverage.tsx'
+import EndpointExposure from './EndpointExposure.tsx'
 import FindingTriage from './FindingTriage.tsx'
 import Investigations from './Investigations.tsx'
 import Reports from './Reports.tsx'
@@ -90,6 +91,10 @@ type Snapshot = {
 }
 
 type EventPage = { events: LiveEvent[]; hasMore: boolean }
+type EvtxExport = { events: LiveEvent[]; parts: [number, number][]; nextPart: number; sessionId: string; startedAt: string }
+
+const MAX_EVTX_PART_BYTES = 24 * 1024 * 1024
+const EVTX_PART_EVENTS = 4_000
 
 type Detail = { type: 'event'; value: LiveEvent } | { type: 'finding'; value: Finding }
 
@@ -98,40 +103,6 @@ const shortTimeFormat = new Intl.DateTimeFormat('en', { hour: '2-digit', minute:
 const formatTime = (value: number) => timeFormat.format(value)
 const formatMoney = (minor: number) => new Intl.NumberFormat('en-PH', { style: 'currency', currency: 'PHP' }).format(minor / 100)
 const triageLabel = (status = 'new') => status === 'false_positive' ? 'False positive' : status.charAt(0).toUpperCase() + status.slice(1)
-const actionLabels: Record<string, string> = {
-  login_page_view: 'Sign-in page viewed', login_failed: 'Failed sign-in', login_success: 'Successful sign-in',
-  csrf_validation_failed: 'CSRF token validation failed',
-  session_cookie_tampering: 'Possible session-cookie tampering', role_change_attempt: 'Privileged-role field attempt',
-  authentication_required: 'Sign-in required', account_overview_redirect: 'Account overview opened',
-  account_lookup_failed: 'Account lookup failed', statement_view: 'Statement viewed',
-  cross_account_read: 'Cross-account statement read', admin_dashboard_view: 'Admin workspace viewed',
-  authorization_denied: 'Access denied', page_not_found: 'Unknown page requested',
-  admin_export: 'Customer accounts exported', money_transfer: 'Money transfer posted',
-  transfer_rejected: 'Money transfer rejected', logout: 'Signed out',
-  unsupported_method: 'Unsupported method rejected', invalid_request: 'Invalid request rejected',
-  proxy_upstream_failure: 'Bank backend failed to respond',
-  proxy_request_rejected: 'Request rejected at VMnet8 proxy',
-  proxy_slow_response: 'Slow proxied HTTP transaction',
-  icmp_echo_request_blocked: 'Blocked ICMP echo request', icmp_echo_reply_blocked: 'Blocked ICMP echo reply',
-  icmp_echo_request_allowed: 'Allowed ICMP echo request', icmp_echo_reply_allowed: 'Allowed ICMP echo reply',
-  atomic_test_execution: 'Atomic Red Team test observed',
-  powershell_encoded_command: 'Encoded PowerShell command pattern',
-  powershell_download_cradle: 'PowerShell download cradle pattern',
-  powershell_defense_evasion: 'PowerShell Defender preference change',
-  powershell_log_clear: 'PowerShell event-log clearing pattern',
-  windows_account_created: 'Windows account created',
-  windows_privileged_group_member_added: 'Windows group membership changed',
-  windows_scheduled_task_created: 'Windows scheduled task created',
-  windows_log_cleared: 'Windows security log cleared',
-  windows_eventlog_disabled: 'Windows Event Log configuration changed',
-  network_flow: 'Network flow observed',
-  dns_query: 'DNS query observed',
-  icmp_destination_unreachable_allowed: 'Allowed ICMP destination unreachable',
-  icmp_time_exceeded_allowed: 'Allowed ICMP time exceeded', icmp_packet_allowed: 'Allowed ICMP packet',
-  icmp_destination_unreachable_blocked: 'Blocked ICMP destination unreachable',
-  icmp_time_exceeded_blocked: 'Blocked ICMP time exceeded', icmp_packet_blocked: 'Blocked ICMP packet',
-}
-const activityLabel = (event: LiveEvent) => event.action ? actionLabels[event.action] ?? event.action : event.detail
 const resultLabel = (event: LiveEvent) => event.action === 'login_page_view'
   ? 'Page loaded' + (event.status ? ' · ' + event.status : '')
   : event.outcome ? event.outcome + (event.status ? ' · ' + event.status : '') : event.status ?? 'Accepted'
@@ -153,7 +124,7 @@ function matchesQuery(event: LiveEvent, query: string) {
   })
 }
 
-function Icon({ name, size = 18 }: { name: 'download' | 'external' | 'search' | 'pause' | 'play' | 'close' | 'overview' | 'findings' | 'events' | 'rules' | 'assets' | 'reports' | 'captures'; size?: number }) {
+function Icon({ name, size = 18 }: { name: 'download' | 'external' | 'search' | 'pause' | 'play' | 'close' | 'overview' | 'findings' | 'events' | 'rules' | 'assets' | 'reports' | 'captures' | 'exposure'; size?: number }) {
   const common = { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const, 'aria-hidden': true as const }
   const paths = {
     download: <><path d="M12 4v11m0 0 4-4m-4 4-4-4" /><path d="M5 17v3h14v-3" /></>,
@@ -167,6 +138,7 @@ function Icon({ name, size = 18 }: { name: 'download' | 'external' | 'search' | 
     events: <path d="M3 12h4l2-5 4 10 3-7 2 2h3" />,
     rules: <><path d="M4 7h10m4 0h2M4 17h2m4 0h10M14 4v6M6 14v6" /></>,
     assets: <><circle cx="12" cy="6" r="3" /><circle cx="6" cy="18" r="3" /><circle cx="18" cy="18" r="3" /><path d="m10 8-3 7m7-7 3 7M9 18h6" /></>,
+    exposure: <><path d="M12 3 20 6v5c0 5-3.4 8.4-8 10-4.6-1.6-8-5-8-10V6l8-3Z" /><path d="M9 12h6m-3-3v6" /></>,
     reports: <><path d="M6 3h9l4 4v14H6V3Z" /><path d="M15 3v5h4M9 13h7M9 17h7" /></>,
     captures: <><rect x="3" y="5" width="18" height="15" rx="2" /><path d="M3 9h18M8 5V3h8v2" /></>,
   }
@@ -239,9 +211,11 @@ export default function LiveLab() {
   const [recentFindings, setRecentFindings] = useState<Record<string, 'New' | 'Updated'>>({})
   const [motionEnabled, setMotionEnabled] = useState(() => !window.matchMedia('(prefers-reduced-motion: reduce)').matches)
   const [exporting, setExporting] = useState(false)
+  const [evtxExport, setEvtxExport] = useState<EvtxExport | null>(null)
   const [exportStatus, setExportStatus] = useState('')
+  const [exportError, setExportError] = useState(false)
   const [captureNotice, setCaptureNotice] = useState('')
-  const [activeView, setActiveView] = useState<'overview' | 'operations' | 'search' | 'coverage' | 'reports' | 'captures'>('overview')
+  const [activeView, setActiveView] = useState<'overview' | 'operations' | 'hunts' | 'exposure' | 'coverage' | 'reports' | 'captures'>('overview')
   const [newEventCount, setNewEventCount] = useState(0)
   const focusedFindingRef = useRef<string | null>(null)
   const previous = useRef<{ total: number; sessionId?: string; findings: Map<string, string> } | null>(null)
@@ -409,7 +383,7 @@ export default function LiveLab() {
       const params = new URLSearchParams({ sessionId, limit: '200' })
       if (before) params.set('before', String(before))
       const response = await fetch('/api/events?' + params, { cache: 'no-store' })
-      if (!response.ok) throw new Error('Archive returned ' + response.status)
+      if (!response.ok) throw new Error('Archive returned ' + response.status + ': ' + (await response.text()).slice(0, 160))
       const page = await response.json() as EventPage
       events.push(...page.events)
       setExportStatus('Loading capture events… ' + events.length.toLocaleString())
@@ -420,32 +394,60 @@ export default function LiveLab() {
   }
 
   async function downloadEvents() {
-    if (!data?.sessionId || !data.events.length || exporting) return
+    if (exporting || (!evtxExport && (!data?.sessionId || !data.totalEvents))) return
     setExporting(true)
+    setExportError(false)
     setExportStatus('Loading capture events…')
     try {
-      const events = await archivedCaptureEvents(data.sessionId)
-      setExportStatus('Creating EVTX from ' + events.length.toLocaleString() + ' events…')
       const wasm = await import('./wasm/pkg/authlens_analyzer.js')
       await wasm.default()
-      const bytes = wasm.export_live_evtx(events.map(event => ({
-        ...event,
-        serverTimeMs: data.serverTimeMs,
-        eventsOutsideRetention: 0,
-        sensorSequenceGaps: data.sensorSequenceGaps ?? 0,
-      })))
+      let batch = evtxExport
+      if (!batch) {
+        if (!data?.sessionId) return
+        const events = (await archivedCaptureEvents(data.sessionId)).map(event => ({
+          ...event,
+          serverTimeMs: data.serverTimeMs,
+          eventsOutsideRetention: 0,
+          sensorSequenceGaps: data.sensorSequenceGaps ?? 0,
+        }))
+        if (!events.length) throw new Error('No archived events are available for this capture.')
+        const parts: [number, number][] = []
+        for (let start = 0; start < events.length;) {
+          let end = Math.min(start + EVTX_PART_EVENTS, events.length)
+          let bytes = wasm.export_live_evtx(events.slice(events.length - end, events.length - start))
+          while (bytes.length > MAX_EVTX_PART_BYTES && end - start > 1) {
+            end = start + Math.ceil((end - start) / 2)
+            bytes = wasm.export_live_evtx(events.slice(events.length - end, events.length - start))
+          }
+          if (bytes.length > MAX_EVTX_PART_BYTES) throw new Error('One event exceeds the analyzer’s EVTX file limit.')
+          parts.push([start, end])
+          start = end
+          setExportStatus('Preparing EVTX parts… ' + start.toLocaleString() + ' of ' + events.length.toLocaleString() + ' events')
+          await new Promise(resolve => window.setTimeout(resolve, 0))
+        }
+        batch = { events, parts, nextPart: 0, sessionId: data.sessionId, startedAt: new Date().toISOString().replace(/[:.]/g, '-') }
+      }
+      const [start, end] = batch.parts[batch.nextPart]
+      setExportStatus('Creating EVTX part ' + (batch.nextPart + 1) + ' of ' + batch.parts.length + '…')
+      const bytes = wasm.export_live_evtx(batch.events.slice(batch.events.length - end, batch.events.length - start))
+      if (bytes.length > MAX_EVTX_PART_BYTES) throw new Error('EVTX part exceeds the analyzer’s 25 MB file limit.')
       if (new TextDecoder().decode(bytes.slice(0, 8)) !== 'ElfFile\0') throw new Error('Invalid EVTX header')
       const blob = new Blob([new Uint8Array(bytes).buffer as ArrayBuffer], { type: 'application/octet-stream' })
       const url = URL.createObjectURL(blob)
       const anchor = document.createElement('a')
       anchor.href = url
-      anchor.download = 'authlens-capture-' + data.sessionId + '-' + new Date().toISOString().replace(/[:.]/g, '-') + '.evtx'
+      anchor.download = 'authlens-capture-' + batch.sessionId + '-' + batch.startedAt + '-part-' + (batch.nextPart + 1) + '-of-' + batch.parts.length + '.evtx'
       document.body.append(anchor)
       anchor.click()
       anchor.remove()
       window.setTimeout(() => URL.revokeObjectURL(url), 0)
-      setExportStatus('Downloaded all ' + events.length.toLocaleString() + ' capture events.')
+      const nextPart = batch.nextPart + 1
+      setEvtxExport(nextPart < batch.parts.length ? { ...batch, nextPart } : null)
+      setExportStatus(nextPart < batch.parts.length
+        ? 'Downloaded part ' + nextPart + ' of ' + batch.parts.length + ' (' + (end - start).toLocaleString() + ' events). Download the next part; analyze each EVTX separately.'
+        : 'Downloaded all ' + batch.events.length.toLocaleString() + ' events in ' + batch.parts.length + ' EVTX part' + (batch.parts.length === 1 ? '.' : 's. Analyze each EVTX separately.'))
     } catch (error) {
+      setExportError(true)
       setExportStatus(error instanceof Error ? error.message : 'EVTX download failed. Check the live monitor connection.')
     } finally {
       setExporting(false)
@@ -516,14 +518,15 @@ export default function LiveLab() {
     <main className="live-main">
       <div ref={workspace} className="live-workspace">
       <div className="live-heading">
-        <div><p className="live-kicker">LIVE MONITOR / {activeView === 'operations' ? 'FINDINGS + EVENTS' : activeView === 'coverage' ? 'DETECTION + COVERAGE' : activeView.toUpperCase()}</p><h1>{activeView === 'overview' ? 'Live security overview' : activeView === 'operations' ? 'Findings and live events' : activeView === 'search' ? 'Archive search' : activeView === 'coverage' ? 'Detection & coverage' : activeView === 'reports' ? 'Investigation reports' : 'Capture sessions'}</h1><p>{activeView === 'overview' ? 'Triage findings, inspect fresh signals, and check capture health.' : activeView === 'operations' ? 'Work the detection queue while the supporting telemetry stays in view.' : activeView === 'search' ? 'Search complete evidence across live and saved captures.' : activeView === 'coverage' ? 'Configure detection rules alongside sensor health and observed assets.' : activeView === 'reports' ? 'Summarize a full capture for review, export, or printing.' : 'Manage live and saved investigations.'}</p></div>
+        <div><p className="live-kicker">LIVE MONITOR / {activeView === 'operations' ? 'FINDINGS + EVENTS' : activeView === 'coverage' ? 'DETECTION + COVERAGE' : activeView === 'exposure' ? 'ENDPOINT EXPOSURE' : activeView.toUpperCase()}</p><h1>{activeView === 'overview' ? 'Live security overview' : activeView === 'operations' ? 'Findings and live events' : activeView === 'hunts' ? 'Threat hunt' : activeView === 'exposure' ? 'Endpoint exposure' : activeView === 'coverage' ? 'Detection & coverage' : activeView === 'reports' ? 'Investigation reports' : 'Capture sessions'}</h1><p>{activeView === 'overview' ? 'Triage findings, inspect fresh signals, and check capture health.' : activeView === 'operations' ? 'Work the detection queue while the supporting telemetry stays in view.' : activeView === 'hunts' ? 'Investigate a hypothesis, preserve evidence, and record a conclusion.' : activeView === 'exposure' ? 'Review installed software, dependency vulnerabilities, and endpoint security posture.' : activeView === 'coverage' ? 'Configure detection rules alongside sensor health and observed assets.' : activeView === 'reports' ? 'Summarize a full capture for review, export, or printing.' : 'Manage live and saved captures.'}</p></div>
         <div className="live-heading-actions">
           <nav className="live-view-shortcuts" aria-label="Monitor sections">
-            {([['overview', 'Overview'], ['operations', 'Findings & events'], ['search', 'Archive search'], ['coverage', 'Detection & coverage'], ['reports', 'Reports'], ['captures', 'Capture sessions']] as const).map(([view, label]) => <button key={view} type="button" aria-current={activeView === view ? 'page' : undefined} onClick={() => navigateToView(view)}><Icon name={view === 'search' ? 'search' : view === 'operations' ? 'findings' : view === 'coverage' ? 'rules' : view} size={16} /><span>{label}</span>{view === 'operations' && <><small>{visible?.findings.length ?? 0}</small>{newEventCount > 0 && <small className="live-unread-badge" aria-label={newEventCount + ' new events'} title={newEventCount + ' new events'}>{newEventCount > 99 ? '99+' : newEventCount + ' new'}</small>}</>}</button>)}
+            {([['overview', 'Overview'], ['operations', 'Findings & events'], ['hunts', 'Threat hunt'], ['exposure', 'Exposure'], ['coverage', 'Detection & coverage'], ['reports', 'Reports'], ['captures', 'Capture sessions']] as const).map(([view, label]) => <button key={view} type="button" aria-current={activeView === view ? 'page' : undefined} onClick={() => navigateToView(view)}><Icon name={view === 'hunts' ? 'search' : view === 'operations' ? 'findings' : view === 'coverage' ? 'rules' : view === 'exposure' ? 'exposure' : view} size={16} /><span>{label}</span>{view === 'operations' && <><small>{visible?.findings.length ?? 0}</small>{newEventCount > 0 && <small className="live-unread-badge" aria-label={newEventCount + ' new events'} title={newEventCount + ' new events'}>{newEventCount > 99 ? '99+' : newEventCount + ' new'}</small>}</>}</button>)}
           </nav>
-          <button className="live-download" type="button" onClick={downloadEvents} disabled={!data?.events.length || exporting}><Icon name="download" size={16} />{exporting ? 'Creating EVTX…' : 'Download capture .evtx'}</button>
+          <button className="live-download" type="button" onClick={downloadEvents} disabled={(!data?.totalEvents && !evtxExport) || exporting}><Icon name="download" size={16} />{exporting ? 'Preparing capture…' : evtxExport ? 'Download part ' + (evtxExport.nextPart + 1) + ' of ' + evtxExport.parts.length + ' .evtx' : 'Download capture .evtx'}</button>
         </div>
       </div>
+      {exportStatus && <p className={'live-export-status' + (exportError ? ' is-error' : '')} role={exportError ? 'alert' : 'status'}>{exportStatus}</p>}
       {captureNotice && <div className="live-capture-notice" role="status"><span>{captureNotice}</span><button type="button" onClick={() => setCaptureNotice('')}>Dismiss</button></div>}
       {activeView === 'overview' && <>
       <div className="live-metrics">
@@ -600,7 +603,6 @@ export default function LiveLab() {
               </tr>) : <tr><td colSpan={5} className="live-empty-cell">{focusedFinding && focusedEvents === null ? 'Loading archived evidence…' : focusedFinding ? 'No archived events are available for this finding.' : visible?.events.length ? 'No events match these filters.' : 'Waiting for traffic to the lab target.'}</td></tr>}</tbody>
             </table>
           </div>
-          {exportStatus && <p className="live-export-status" role="status">{exportStatus}</p>}
         </section>
         <aside className="live-panel live-findings-queue" aria-labelledby="findings-title">
           <div className="live-workbench-heading"><div><span className="live-kicker">TRIAGE QUEUE · {openFindings} OPEN</span><h2 id="findings-title">Detection findings</h2></div><span>{filteredFindings.length} / {visible?.findings.length ?? 0}</span></div>
@@ -616,7 +618,8 @@ export default function LiveLab() {
           </article>)}</div> : <div className="live-empty">{visible?.findings.length ? 'No findings match these filters.' : 'No findings yet. Detection results will appear here when lab traffic matches a rule.'}</div>}
         </aside>
       </section>}
-      {activeView === 'search' && <ArchiveSearch />}
+      {activeView === 'hunts' && <ArchiveSearch />}
+      {activeView === 'exposure' && <EndpointExposure />}
       {activeView === 'coverage' && <DetectionCoverage />}
       {activeView === 'reports' && <Reports />}
       {activeView === 'captures' && <Investigations activeSessionId={data?.sessionId ?? ''} totalEvents={data?.totalEvents ?? 0} archivedEvents={data?.archivedEvents ?? 0} archiveErrors={data?.archiveErrors ?? 0} />}
