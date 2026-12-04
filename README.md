@@ -1,6 +1,6 @@
 # AuthLens
 
-AuthLens is a browser-based security log triage workspace. It uses a Rust WebAssembly core to parse Windows Security `.evtx` files and Linux OpenSSH and auditd text logs, then places authentication, privileged-use, and selected account-management activity into one timeline.
+AuthLens has a browser-based log analyzer and a local live security monitor. The Rust WebAssembly analyzer reads Windows Security `.evtx` files and Linux OpenSSH and auditd text logs. The optional Docker monitor collects lab and selected host telemetry, archives evidence in SQLite, and provides detection triage, threat hunts, reports, and endpoint exposure review.
 
 **Try the web app:** https://augustx-ln.github.io/authlens/
 
@@ -15,6 +15,8 @@ AuthLens is a browser-based security log triage workspace. It uses a Rust WebAss
 - Shows privileged use and account changes as timeline activity; account creation and group additions also create informational review findings.
 - Shows an event timeline, searchable/filterable event table, finding details, and JSON/CSV export.
 - Includes a synthetic log sample so the demo works without access to real systems or data.
+- Runs a local monitor with capture sessions, archived event search, saved hunts and bookmarks, finding triage, ATT&CK-aligned reports, rule settings, and sensor and asset coverage.
+- Inventories local Windows software and selected Firewall and Defender checks; imported OSV-Scanner reports add project dependency vulnerability matches. Windows application names alone are not matched to CVEs.
 
 ## Two-minute browser demo
 
@@ -24,7 +26,7 @@ Open the [web app](https://augustx-ln.github.io/authlens/) and choose **Open sam
 
 ## Privacy and limits
 
-The deployed site is static. The selected log file is read by the browser and passed to the Rust WebAssembly analyzer in the same tab; the public site has no backend, analytics, or log upload endpoint. It does not store log contents in browser storage. The optional Docker lab runs a local Rust server and keeps its recent activity in a local Docker volume. Use only logs you are permitted to analyze, and avoid putting employer or customer data in public issue reports.
+The deployed site is static. The selected log file is read by the browser and passed to the Rust WebAssembly analyzer in the same tab; the public site has no backend, analytics, or log upload endpoint. It does not store log contents in browser storage. The optional Docker monitor stores its capture history in SQLite in a local Docker volume. Use only logs you are permitted to analyze, and avoid putting employer or customer data in public issue reports.
 
 The combined case is limited to 25 MB and analysis is capped at 100,000 events. The report retains all parsed events and caps findings at 500, prioritizing high and medium severity first. Detection thresholds are intentionally simple and can produce false positives or miss activity. Findings are investigation leads, not proof of compromise. The Linux parser targets common OpenSSH/sudo messages and selected auditd record types; syslog timestamps have no year or timezone, so AuthLens uses the current year and displays them in the browser's local timezone. Auditd coverage depends on the host recording those event types. Windows event collection depends on the relevant audit policies being enabled. Other event types and formats are ignored.
 
@@ -68,7 +70,7 @@ The local listener can forward allowed or blocked ICMP records from Windows Fire
 
 The private `Harborline-Lab` folder also contains an optional Windows event sensor. It reads PowerShell Operational 4104, selected Security account/group/task/log events, Task Scheduler 106, and System 7040. It forwards only allowlisted event IDs, short actor/target fields, and matched signal names; it never sends event messages, script-block text, or command lines. Script Block Logging and the relevant Windows audit policies must already be enabled. Security log access may require an account with Event Log Reader permission or an elevated sensor process. This is targeted host telemetry, not a full Sysmon or endpoint detection feed.
 
-**Download .evtx** exports the latest 1,500 retained lab events as a valid `.evtx` file readable in Windows Event Viewer. These are synthetic `AuthLens-LiveLab` records in the Windows Application channel, not Security events collected from the host. Open `http://localhost:3000/` to analyze the file with the matching local build; the monitor is at `/monitor`. The file analyzer recognizes these live monitor records alongside its supported Windows Security and Linux auth/audit events.
+**Download capture .evtx** exports archived events from the active capture, in numbered EVTX parts kept below the analyzer's 25 MB file limit. Download each part and analyze it separately. These are synthetic `AuthLens-LiveLab` records in the Windows Application channel, not Security events collected from the host. Open `http://localhost:3000/` to analyze a part with the matching local build; the monitor is at `/monitor`. The file analyzer recognizes these live monitor records alongside its supported Windows Security and Linux auth/audit events.
 
 1. Start Docker Desktop in Linux-container mode. In PowerShell, find the Windows address on the network shared with Kali:
 
@@ -110,19 +112,26 @@ The container sees connections to published ports only. A default Nmap SYN scan 
 
 ## Architecture
 
-- `crates/analyzer` — Rust parsers, normalization, detection rules, and the WebAssembly interface.
-- `web` — React and TypeScript interface, file handling, visualization, filtering, and exports.
-- `crates/lab`, `Dockerfile`, and Compose files — isolated live target, scan-pattern detection, and a local monitor. Only the standalone launcher opts into published target ports.
-- `.github/workflows/pages.yml` — builds the Rust WebAssembly package and static website, then deploys it to GitHub Pages.
+- `crates/analyzer` — Rust log parsers, file-analysis rules, EVTX export, and the WebAssembly interface.
+- `web` — React and TypeScript file analyzer and local monitor workspaces for live telemetry, investigations, hunts, detection coverage, reports, capture sessions, and exposure review.
+- `crates/lab` — local HTTP collectors, live detection rules, SQLite event and finding archive, capture management, hunt and rule APIs, reports, and endpoint inventory storage.
+- `scripts/collect-endpoint-posture.ps1` — read-only Windows inventory and selected Firewall and Defender checks; [endpoint exposure setup](docs/endpoint-exposure.md) explains dependency report import.
+- `Dockerfile` and Compose files — local monitor container and an optional standalone target. The base Compose file publishes only the monitor on `localhost:3000`.
+- `.github/workflows/pages.yml` — builds and publishes the static file analyzer to GitHub Pages. GitHub Pages has no running monitor or archived data.
 
-The detection thresholds are fixed in the source: five failed attempts against one account within ten minutes; at least eight failures across five accounts from one source within ten minutes; and a same-source, same-account success within thirty minutes after a failure. Related authentication events from separate files in one case are evaluated together.
+File analysis uses fixed thresholds in the Rust source, including five failures against one account in ten minutes, eight failures across five accounts from one source in ten minutes, and a related success within thirty minutes after a failure. Related authentication events from separate files in one case are evaluated together. The local monitor's **Detection & coverage** workspace can enable or disable live rules and override their severity; numeric thresholds and time windows remain in source. Rule settings and archived evidence persist in SQLite.
 
 ## Detection references
 
 - [MITRE ATT&CK T1110: Brute Force](https://attack.mitre.org/techniques/T1110/)
 - [MITRE ATT&CK T1110.003: Password Spraying](https://attack.mitre.org/techniques/T1110/003/)
+- [MITRE ATT&CK T1110.004: Credential Stuffing](https://attack.mitre.org/techniques/T1110/004/)
+- [MITRE ATT&CK T1046: Network Service Discovery](https://attack.mitre.org/techniques/T1046/)
+- [MITRE ATT&CK T1499.003: Application Exhaustion Flood](https://attack.mitre.org/techniques/T1499/003/)
 - [MITRE ATT&CK T1136: Create Account](https://attack.mitre.org/techniques/T1136/)
 - [MITRE ATT&CK T1098.007: Additional Local or Domain Groups](https://attack.mitre.org/techniques/T1098/007/)
+- [MITRE ATT&CK T1685.001: Disable or Modify Windows Event Log](https://attack.mitre.org/techniques/T1685/001/)
+- [MITRE ATT&CK T1685.005: Clear Windows Event Logs](https://attack.mitre.org/techniques/T1685/005/)
 - [Microsoft Windows advanced audit policy event reference](https://learn.microsoft.com/windows-server/identity/ad-ds/plan/security-best-practices/advanced-audit-policy-configuration)
 - [Red Hat Enterprise Linux audit system guide](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/security_hardening/auditing-the-system_security-hardening)
 
