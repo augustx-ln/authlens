@@ -4,6 +4,7 @@ services:
     environment:
       LAB_BIND_IP: ${LAB_BIND_IP:-127.0.0.1}
       AUTHLENS_DB_PATH: /data/authlens-live-state.sqlite3
+      SQLITE_TMPDIR: /data
     volumes:
       - authlens-live-data:/data
     ports:

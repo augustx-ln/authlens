@@ -90,10 +90,23 @@ type Snapshot = {
   archiveErrors?: number
   analysisWindowEvents?: number
   networkEventsOmitted?: number
+  eventSequences?: number[]
+  monitorStartedMs?: number
+  captureDegraded?: boolean
+  sensorHeartbeats?: { sensor: string; receivedMs: number; pendingBatches?: number; oldestQueuedMs?: number; readErrors?: number }[]
+  archiveBytes?: number
 }
 
 type EventPage = { events: LiveEvent[]; hasMore: boolean }
-type EvtxExport = { events: LiveEvent[]; parts: [number, number][]; nextPart: number; sessionId: string; startedAt: string }
+type EvtxExport = {
+  before: number
+  remaining: number
+  total: number
+  part: number
+  sessionId: string
+  startedAt: string
+}
+type ExportCapture = { eventCount: number; lastSequence: number | null }
 
 const MAX_EVTX_PART_BYTES = 24 * 1024 * 1024
 const EVTX_PART_EVENTS = 4_000
@@ -288,12 +301,37 @@ export default function LiveLab() {
     let active = true
     let batchTimer: number | undefined
     let findingTimer: number | undefined
+    let cursor: Snapshot | null = null
+    let refreshing = false
+    const abort = new AbortController()
     const refresh = async () => {
+      if (refreshing) return
+      refreshing = true
       try {
-        const response = await fetch('/api/live', { cache: 'no-store' })
+        const params = new URLSearchParams()
+        if (cursor?.sessionId && cursor.lastSequence != null && cursor.monitorStartedMs != null) {
+          params.set('sessionId', cursor.sessionId)
+          params.set('after', String(cursor.lastSequence))
+          params.set('monitorStartedMs', String(cursor.monitorStartedMs))
+        }
+        let response = await fetch('/api/live?' + params, { cache: 'no-store', signal: abort.signal })
         if (!response.ok) throw new Error('Monitor returned ' + response.status)
-        const next = await response.json() as Snapshot
+        let next = await response.json() as Snapshot
+        if (next.eventSequences) {
+          const retained = new Map(cursor?.events.map(event => [event.sequence, event]))
+          for (const event of next.events) retained.set(event.sequence, event)
+          const events = next.eventSequences.map(sequence => retained.get(sequence))
+          if (events.every(event => event !== undefined)) {
+            next = { ...next, events }
+          } else {
+            response = await fetch('/api/live', { cache: 'no-store', signal: abort.signal })
+            if (!response.ok) throw new Error('Monitor returned ' + response.status)
+            next = await response.json() as Snapshot
+          }
+        }
         if (!active) return
+        const priorSequence = cursor?.lastSequence
+        cursor = next
         const prior = previous.current
         if (next.sessionId) {
           let storedSessionId: string | null = null
@@ -308,7 +346,9 @@ export default function LiveLab() {
         if (sameCapture && prior && next.totalEvents > prior.total) {
           const addedEvents = next.totalEvents - prior.total
           setActivityPulse(value => value + 1)
-          setRecentBatch({ first: prior.total + 1, last: next.totalEvents, count: addedEvents })
+          if (priorSequence != null && next.lastSequence != null) {
+            setRecentBatch({ first: priorSequence + 1, last: next.lastSequence, count: addedEvents })
+          }
           if (activeViewRef.current !== 'operations' || frozenRef.current || focusedFindingRef.current) setNewEventCount(count => count + addedEvents)
           window.clearTimeout(batchTimer)
           batchTimer = window.setTimeout(() => setRecentBatch(null), 5000)
@@ -346,11 +386,13 @@ export default function LiveLab() {
         setUpdatedAt(Date.now())
       } catch {
         if (active) setConnected(false)
+      } finally {
+        refreshing = false
       }
     }
     void refresh()
     const timer = window.setInterval(() => void refresh(), 1500)
-    return () => { active = false; window.clearInterval(timer); window.clearTimeout(batchTimer); window.clearTimeout(findingTimer) }
+    return () => { active = false; abort.abort(); window.clearInterval(timer); window.clearTimeout(batchTimer); window.clearTimeout(findingTimer) }
   }, [])
 
   useEffect(() => {
@@ -418,76 +460,74 @@ export default function LiveLab() {
   const shownSources = new Set(shown.map(({ event }) => event.source)).size
   const shownAttention = shown.filter(({ event }) => (event.status ?? 0) >= 400 || event.outcome === 'Blocked').length
 
-  async function archivedCaptureEvents(sessionId: string) {
-    const events: LiveEvent[] = []
-    let before: number | undefined
-    while (true) {
-      const params = new URLSearchParams({ sessionId, limit: '200' })
-      if (before) params.set('before', String(before))
-      const response = await fetch('/api/events?' + params, { cache: 'no-store' })
-      if (!response.ok) throw new Error('Archive returned ' + response.status + ': ' + (await response.text()).slice(0, 160))
-      const page = await response.json() as EventPage
-      events.push(...page.events)
-      setExportStatus('Loading capture events… ' + events.length.toLocaleString())
-      if (!page.hasMore || !page.events.length) return events
-      before = page.events[page.events.length - 1].sequence
-      if (!before || events.length >= 100_000) throw new Error('Capture exceeds the 100,000-event EVTX limit.')
-    }
-  }
-
   async function downloadEvents() {
     if (exporting || (!evtxExport && (!data?.sessionId || !data.totalEvents))) return
     setExporting(true)
     setExportError(false)
-    setExportStatus('Loading capture events…')
+    setExportStatus('Reading the capture archive…')
     try {
-      const wasm = await import('./wasm/pkg/authlens_analyzer.js')
-      await wasm.default()
       let batch = evtxExport
       if (!batch) {
         if (!data?.sessionId) return
-        const events = (await archivedCaptureEvents(data.sessionId)).map(event => ({
-          ...event,
-          serverTimeMs: data.serverTimeMs,
-          eventsOutsideRetention: 0,
-          sensorSequenceGaps: data.sensorSequenceGaps ?? 0,
-        }))
-        if (!events.length) throw new Error('No archived events are available for this capture.')
-        const parts: [number, number][] = []
-        for (let start = 0; start < events.length;) {
-          let end = Math.min(start + EVTX_PART_EVENTS, events.length)
-          let bytes = wasm.export_live_evtx(events.slice(events.length - end, events.length - start))
-          while (bytes.length > MAX_EVTX_PART_BYTES && end - start > 1) {
-            end = start + Math.ceil((end - start) / 2)
-            bytes = wasm.export_live_evtx(events.slice(events.length - end, events.length - start))
-          }
-          if (bytes.length > MAX_EVTX_PART_BYTES) throw new Error('One event exceeds the analyzer’s EVTX file limit.')
-          parts.push([start, end])
-          start = end
-          setExportStatus('Preparing EVTX parts… ' + start.toLocaleString() + ' of ' + events.length.toLocaleString() + ' events')
-          await new Promise(resolve => window.setTimeout(resolve, 0))
+        const response = await fetch('/api/capture-sessions/' + encodeURIComponent(data.sessionId), { cache: 'no-store' })
+        if (!response.ok) throw new Error('Could not open the capture archive.')
+        const capture = await response.json() as ExportCapture
+        if (!capture.lastSequence || !capture.eventCount) throw new Error('No archived events are available for this capture.')
+        batch = {
+          before: capture.lastSequence + 1,
+          remaining: capture.eventCount,
+          total: capture.eventCount,
+          part: 1,
+          sessionId: data.sessionId,
+          startedAt: new Date().toISOString().replace(/[:.]/g, '-'),
         }
-        batch = { events, parts, nextPart: 0, sessionId: data.sessionId, startedAt: new Date().toISOString().replace(/[:.]/g, '-') }
+        setEvtxExport(batch)
       }
-      const [start, end] = batch.parts[batch.nextPart]
-      setExportStatus('Creating EVTX part ' + (batch.nextPart + 1) + ' of ' + batch.parts.length + '…')
-      const bytes = wasm.export_live_evtx(batch.events.slice(batch.events.length - end, batch.events.length - start))
-      if (bytes.length > MAX_EVTX_PART_BYTES) throw new Error('EVTX part exceeds the analyzer’s 25 MB file limit.')
+      const wasm = await import('./wasm/pkg/authlens_analyzer.js')
+      await wasm.default()
+      const events: LiveEvent[] = []
+      let before = batch.before
+      const requested = Math.min(EVTX_PART_EVENTS, batch.remaining)
+      while (events.length < requested) {
+        const params = new URLSearchParams({
+          sessionId: batch.sessionId,
+          before: String(before),
+          limit: String(Math.min(200, requested - events.length)),
+        })
+        const response = await fetch('/api/events?' + params, { cache: 'no-store' })
+        if (!response.ok) throw new Error('Archive returned ' + response.status)
+        const page = await response.json() as EventPage
+        const lastSequence = page.events.at(-1)?.sequence
+        if (!lastSequence || lastSequence >= before) throw new Error('The capture changed. Restart the export to use the current archive.')
+        events.push(...page.events)
+        before = lastSequence
+        if (!page.hasMore && events.length < requested) throw new Error('The capture is missing events. Restart the export to use the current archive.')
+      }
+
+      let count = events.length
+      let bytes = wasm.export_live_evtx(events)
+      while (bytes.length > MAX_EVTX_PART_BYTES && count > 1) {
+        count = Math.ceil(count / 2)
+        bytes = wasm.export_live_evtx(events.slice(0, count))
+      }
+      if (bytes.length > MAX_EVTX_PART_BYTES) throw new Error('One event exceeds the 25 MB EVTX file limit.')
       if (new TextDecoder().decode(bytes.slice(0, 8)) !== 'ElfFile\0') throw new Error('Invalid EVTX header')
+      const firstSequence = events[count - 1].sequence
+      const lastSequence = events[0].sequence
+      if (firstSequence == null || lastSequence == null) throw new Error('An archived event is missing its sequence.')
       const blob = new Blob([new Uint8Array(bytes).buffer as ArrayBuffer], { type: 'application/octet-stream' })
       const url = URL.createObjectURL(blob)
       const anchor = document.createElement('a')
       anchor.href = url
-      anchor.download = 'authlens-capture-' + batch.sessionId + '-' + batch.startedAt + '-part-' + (batch.nextPart + 1) + '-of-' + batch.parts.length + '.evtx'
+      anchor.download = 'authlens-capture-' + batch.sessionId + '-' + batch.startedAt + '-part-' + String(batch.part).padStart(3, '0') + '-' + firstSequence + '-' + lastSequence + '.evtx'
       document.body.append(anchor)
       anchor.click()
       anchor.remove()
-      window.setTimeout(() => URL.revokeObjectURL(url), 0)
-      const nextPart = batch.nextPart + 1
-      setEvtxExport(nextPart < batch.parts.length ? { ...batch, nextPart } : null)
-      setExportStatus(nextPart < batch.parts.length
-        ? 'Downloaded part ' + nextPart + ' of ' + batch.parts.length + ' (' + (end - start).toLocaleString() + ' events). Download the next part; analyze each EVTX separately.'
-        : 'Downloaded all ' + batch.events.length.toLocaleString() + ' events in ' + batch.parts.length + ' EVTX part' + (batch.parts.length === 1 ? '.' : 's. Analyze each EVTX separately.'))
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+      const remaining = batch.remaining - count
+      setEvtxExport(remaining ? { ...batch, before: firstSequence, remaining, part: batch.part + 1 } : null)
+      const progress = (batch.total - remaining).toLocaleString() + ' of ' + batch.total.toLocaleString() + ' events downloaded'
+      setExportStatus('Part ' + batch.part + ' · ' + count.toLocaleString() + ' events · sequences ' + firstSequence + '–' + lastSequence + ' · ' + progress + '.')
     } catch (error) {
       setExportError(true)
       setExportStatus(error instanceof Error ? error.message : 'EVTX download failed. Check the live monitor connection.')
@@ -545,6 +585,13 @@ export default function LiveLab() {
     if (workspace.current) workspace.current.scrollTop = 0
   }
 
+  const statusLabel = !connected ? data ? 'Reconnecting…' : 'Connecting…'
+    : data?.captureDegraded ? 'Capture degraded'
+    : frozen ? 'View frozen' : 'Monitoring live'
+  const statusShort = !connected ? 'Connecting' : data?.captureDegraded ? 'Degraded' : frozen ? 'Frozen' : 'Live'
+  const statusTone = !connected || data?.captureDegraded ? 'is-disconnected' : frozen ? 'is-frozen' : 'is-connected'
+  const statusTitle = data?.captureDegraded ? 'One or more configured sensors are unavailable. See Detection & coverage.' : undefined
+
   return <div className={'live-shell ' + (motionEnabled ? 'motion-on' : 'motion-off')}>
     <header className="live-topbar">
       <div className="live-brand"><span className="live-brand-mark">◇</span><strong>auth<span>lens</span></strong><span className="live-tag">DOCKER LAB</span></div>
@@ -553,7 +600,9 @@ export default function LiveLab() {
           <span>DEFENDED TARGET</span>
           {data ? <a href={targetUrl} target="_blank" rel="noreferrer" title={targetUrl} aria-label={'Open defended lab target ' + targetDisplay}><strong>{targetDisplay}</strong><Icon name="external" size={13} /></a> : <strong>{targetDisplay}</strong>}
         </div>
-        <span className={'live-status live-topbar-status ' + (connected ? frozen ? 'is-frozen' : 'is-connected' : 'is-disconnected')} role="status"><i /><span className="live-status-label">{connected ? frozen ? 'View frozen' : 'Monitoring live' : data ? 'Reconnecting…' : 'Connecting…'}</span><span className="live-status-short">{connected ? frozen ? 'Frozen' : 'Live' : data ? 'Retrying' : 'Starting'}</span></span>
+        <span className={'live-status live-topbar-status ' + statusTone} title={statusTitle} role="status">
+          <i /><span className="live-status-label">{statusLabel}</span><span className="live-status-short">{statusShort}</span>
+        </span>
         <a className="live-file-analysis" href="https://augustx-ln.github.io/authlens/" target="_blank" rel="noreferrer">File analysis <Icon name="external" size={14} /></a>
       </div>
     </header>
@@ -565,10 +614,12 @@ export default function LiveLab() {
           <nav className="live-view-shortcuts" aria-label="Monitor sections">
             {([['overview', 'Overview'], ['operations', 'Findings & events'], ['hunts', 'Threat hunt'], ['exposure', 'Exposure'], ['coverage', 'Detection & coverage'], ['reports', 'Reports'], ['captures', 'Capture sessions']] as const).map(([view, label]) => <button key={view} type="button" aria-current={activeView === view ? 'page' : undefined} onClick={() => navigateToView(view)}><Icon name={view === 'hunts' ? 'search' : view === 'operations' ? 'findings' : view === 'coverage' ? 'rules' : view === 'exposure' ? 'exposure' : view} size={16} /><span>{label}</span>{view === 'operations' && <><small>{visible?.findings.length ?? 0}</small>{newEventCount > 0 && <small className="live-unread-badge" aria-label={newEventCount + ' new events'} title={newEventCount + ' new events'}>{newEventCount > 99 ? '99+' : newEventCount + ' new'}</small>}</>}</button>)}
           </nav>
-          <button className="live-download" type="button" onClick={downloadEvents} disabled={(!data?.totalEvents && !evtxExport) || exporting}><Icon name="download" size={16} />{exporting ? 'Preparing capture…' : evtxExport ? 'Download part ' + (evtxExport.nextPart + 1) + ' of ' + evtxExport.parts.length + ' .evtx' : 'Download capture .evtx'}</button>
+          <button className="live-download" type="button" onClick={downloadEvents} disabled={(!data?.totalEvents && !evtxExport) || exporting}><Icon name="download" size={16} />{exporting ? 'Preparing capture…' : evtxExport ? 'Download part ' + evtxExport.part + ' .evtx' : 'Download capture .evtx'}</button>
         </div>
       </div>
-      {exportStatus && <p className={'live-export-status' + (exportError ? ' is-error' : '')} role={exportError ? 'alert' : 'status'}>{exportStatus}</p>}
+      {exportStatus && <p className={'live-export-status' + (exportError ? ' is-error' : '')} role={exportError ? 'alert' : 'status'}>
+        {exportStatus}{evtxExport && !exporting && <> <button type="button" onClick={() => { setEvtxExport(null); setExportStatus('') }}>Reset export</button></>}
+      </p>}
       {captureNotice && <div className="live-capture-notice" role="status"><span>{captureNotice}</span><button type="button" onClick={() => setCaptureNotice('')}>Dismiss</button></div>}
       {activeView === 'overview' && <>
       <div className="live-metrics">
@@ -580,7 +631,7 @@ export default function LiveLab() {
       <div className="live-integrity" aria-label="Capture health">
         <span><small>Capture</small><strong>{data?.sessionId ? data.sessionId.slice(0, 12) : 'Connecting'}</strong></span>
         <span><small>Heartbeat</small><strong>{data?.serverTimeMs ? formatTime(data.serverTimeMs) : 'Waiting'}</strong></span>
-        <span><small>Archive</small><strong>{(data?.archivedEvents ?? 0).toLocaleString()} events · {data?.archiveErrors ?? 0} errors</strong></span>
+        <span><small>Archive</small><strong>{(data?.archivedEvents ?? 0).toLocaleString()} events · {data?.archiveErrors ?? 0} errors{data?.archiveBytes != null ? ' · ' + (data.archiveBytes / 1024 / 1024).toFixed(1) + ' MiB' : ''}</strong></span>
         <span><small>HTTP errors</small><strong>{httpErrors} in retained events</strong></span>
       </div>
       <div className="live-overview-grid">

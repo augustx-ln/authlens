@@ -6,7 +6,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, patch, post},
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -169,6 +169,8 @@ enum ArchiveWrite {
 struct LabState {
     events: VecDeque<Event>,
     live_signal_events: VecDeque<Event>,
+    http_rule_events: VecDeque<Event>,
+    host_rule_events: VecDeque<Event>,
     findings: VecDeque<Finding>,
     network_scan_windows: HashMap<String, NetworkScanWindow>,
     total_events: u64,
@@ -177,13 +179,42 @@ struct LabState {
     process_started_ms: u64,
     session_id: String,
     archive: Option<Connection>,
+    archive_path: Option<PathBuf>,
+    archive_stats: Arc<Mutex<Option<(Instant, ArchiveStats)>>>,
     archive_writer: Option<mpsc::Sender<ArchiveWrite>>,
     archive_errors: u64,
     writer_errors: Arc<AtomicU64>,
     sensor_events: HashSet<(String, u64)>,
     rule_settings: HashMap<String, RuleOverride>,
+    sensor_heartbeats: HashMap<String, SensorHeartbeat>,
 }
 
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SensorHeartbeat {
+    sensor: String,
+    pending_batches: Option<u64>,
+    oldest_queued_ms: Option<u64>,
+    read_errors: Option<usize>,
+    #[serde(skip_deserializing)]
+    received_ms: u64,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct LiveQuery {
+    session_id: Option<String>,
+    after: Option<u64>,
+    monitor_started_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ArchiveStats {
+    events: u64,
+    finding_updates: u64,
+    first_sequence: Option<u64>,
+    bytes: u64,
+}
 #[derive(Default)]
 struct NetworkScanWindow {
     events: VecDeque<NetworkScanSample>,
@@ -263,10 +294,13 @@ impl NetworkScanWindow {
 #[serde(rename_all = "camelCase")]
 struct Snapshot {
     events: Vec<Event>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event_sequences: Option<Vec<u64>>,
     findings: Vec<Finding>,
     total_events: u64,
     session_id: String,
     started_ms: u64,
+    monitor_started_ms: u64,
     server_time_ms: u64,
     first_sequence: Option<u64>,
     last_sequence: Option<u64>,
@@ -278,8 +312,11 @@ struct Snapshot {
     archived_finding_updates: u64,
     archive_first_sequence: Option<u64>,
     archive_errors: u64,
+    archive_bytes: u64,
     analysis_window_events: usize,
     network_events_omitted: usize,
+    capture_degraded: bool,
+    sensor_heartbeats: Vec<SensorHeartbeat>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -419,6 +456,8 @@ struct OperationalHealth {
     assets: Vec<ObservedAsset>,
     archive_errors: u64,
     active_session_id: String,
+    sensor_heartbeats: Vec<SensorHeartbeat>,
+    expect_sensors: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1094,7 +1133,7 @@ async fn ingest(
         Some("login_failed" | "login_success")
     ) {
         let failures = lab
-            .events
+            .http_rule_events
             .iter()
             .filter(|item| {
                 item.source == event.source
@@ -1437,7 +1476,8 @@ impl LabState {
             CREATE INDEX IF NOT EXISTS events_session_sequence ON events(json_extract(json, '$.monitorSessionId'), sequence);
             CREATE INDEX IF NOT EXISTS events_source_sequence ON events(json_extract(json, '$.source'), sequence);
             CREATE INDEX IF NOT EXISTS events_kind_sequence ON events(json_extract(json, '$.kind'), sequence);
-            CREATE INDEX IF NOT EXISTS events_time_sequence ON events(json_extract(json, '$.atMs'), sequence);",
+            CREATE INDEX IF NOT EXISTS events_time_sequence ON events(json_extract(json, '$.atMs'), sequence);
+            CREATE INDEX IF NOT EXISTS events_session_kind_sequence ON events(json_extract(json, '$.monitorSessionId'), json_extract(json, '$.kind'), sequence);",
             )
             .map_err(io::Error::other)?;
         let has_session_id = {
@@ -1594,6 +1634,7 @@ impl LabState {
                 .map_err(io::Error::other)?;
         }
         state.archive = Some(archive);
+        state.archive_path = Some(archive_path.clone());
         state.archive_writer = Some(start_archive_writer(
             archive_path,
             Arc::clone(&state.writer_errors),
@@ -1609,6 +1650,7 @@ impl LabState {
         }
         state.apply_rule_settings_to_findings();
         state.rebuild_live_signal_events();
+        state.reload_rule_events()?;
         state.rebuild_network_scan_windows();
         Ok(state)
     }
@@ -1699,6 +1741,41 @@ impl LabState {
             .collect();
     }
 
+    fn reload_rule_events(&mut self) -> io::Result<()> {
+        let Some(archive) = &self.archive else {
+            return Ok(());
+        };
+        let mut query = archive
+            .prepare(
+                "SELECT json FROM events WHERE json_extract(json, '$.monitorSessionId') = ?1
+               AND json_extract(json, '$.kind') = ?2 ORDER BY sequence DESC LIMIT ?3",
+            )
+            .map_err(io::Error::other)?;
+        let mut read_kind = |kind: &str| {
+            query
+                .query_map(params![self.session_id, kind, MAX_ANALYSIS_EVENTS], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(io::Error::other)?
+                .map(|row| {
+                    let json = row.map_err(io::Error::other)?;
+                    serde_json::from_str(&json).map_err(io::Error::other)
+                })
+                .collect::<io::Result<VecDeque<Event>>>()
+        };
+        self.http_rule_events = read_kind("http")?;
+        self.host_rule_events = read_kind("host")?;
+        Ok(())
+    }
+
+    fn rule_events(&self, kind: &str) -> &VecDeque<Event> {
+        match kind {
+            "http" => &self.http_rule_events,
+            "host" => &self.host_rule_events,
+            _ => &self.events,
+        }
+    }
+
     fn record(&mut self, mut event: Event) {
         // shortcut: Docker Desktop probes published TCP ports at startup; ignore the first ten seconds.
         if event.kind == "connection"
@@ -1733,6 +1810,15 @@ impl LabState {
     fn apply_recorded_event(&mut self, event: Event) {
         self.events.push_front(event.clone());
         self.events.truncate(MAX_ANALYSIS_EVENTS);
+        let rule_events = match event.kind.as_str() {
+            "http" => Some(&mut self.http_rule_events),
+            "host" => Some(&mut self.host_rule_events),
+            _ => None,
+        };
+        if let Some(rule_events) = rule_events {
+            rule_events.push_front(event.clone());
+            rule_events.truncate(MAX_ANALYSIS_EVENTS);
+        }
         if event.kind != "network" {
             self.live_signal_events.push_front(event.clone());
             self.live_signal_events.truncate(MAX_EVENTS);
@@ -1788,7 +1874,7 @@ impl LabState {
             }
         } else if event.kind == "http" {
             let recent: Vec<_> = self
-                .events
+                .http_rule_events
                 .iter()
                 .filter(|item| {
                     item.source == event.source
@@ -1839,7 +1925,7 @@ impl LabState {
             }
 
             let paths: HashSet<_> = self
-                .events
+                .http_rule_events
                 .iter()
                 .filter(|item| {
                     item.source == event.source
@@ -1892,7 +1978,7 @@ impl LabState {
             return;
         }
         let pair_refs: HashSet<_> = self
-            .events
+            .http_rule_events
             .iter()
             .filter(|item| {
                 item.kind == "http"
@@ -1908,7 +1994,7 @@ impl LabState {
             .filter_map(|item| item.credential_pair_ref.as_deref())
             .collect();
         let usernames: HashSet<_> = self
-            .events
+            .http_rule_events
             .iter()
             .filter(|item| {
                 item.kind == "http"
@@ -1957,7 +2043,7 @@ impl LabState {
         else {
             return;
         };
-        let success = self.events.iter().find(|item| {
+        let success = self.http_rule_events.iter().find(|item| {
             item.kind == "http"
                 && item.action.as_deref() == Some("login_success")
                 && item.actor.as_deref() == Some(actor)
@@ -1968,8 +2054,8 @@ impl LabState {
         let Some(success) = success else {
             return;
         };
-        let failed = self
-            .events
+        let failures: Vec<_> = self
+            .http_rule_events
             .iter()
             .filter(|item| {
                 item.kind == "http"
@@ -1979,14 +2065,15 @@ impl LabState {
                     && item.at_ms <= success.at_ms
                     && success.at_ms.saturating_sub(item.at_ms) <= 600_000
             })
-            .count();
+            .collect();
+        let failed = failures.len();
         if failed < 3 {
             return;
         }
 
         let (action_label, new_recipient, high_value) = if action == "money_transfer" {
             let recipient = event.target.as_deref().unwrap_or("unknown");
-            let seen_before = self.events.iter().any(|item| {
+            let seen_before = self.http_rule_events.iter().any(|item| {
                 item.kind == "http"
                     && item.action.as_deref() == Some("money_transfer")
                     && item.actor.as_deref() == Some(actor)
@@ -2003,7 +2090,12 @@ impl LabState {
         } else {
             ("admin account export".to_owned(), false, false)
         };
-        self.upsert(
+        let evidence_ids = std::iter::once(event.sequence)
+            .chain(std::iter::once(success.sequence))
+            .chain(failures.iter().map(|failure| failure.sequence))
+            .take(100)
+            .collect::<Vec<_>>();
+        self.upsert_with_evidence(
             format!("risky-action:{session_ref}"),
             "Risky action after suspicious sign-in",
             "High",
@@ -2012,9 +2104,10 @@ impl LabState {
                 "{failed} failed sign-in(s) for {actor} preceded a successful sign-in; the same session then performed {action_label} within 10 minutes"
             ),
             failed + 2,
+            Some(evidence_ids.clone()),
         );
         if action == "money_transfer" && (high_value || (new_recipient && failed >= 5)) {
-            self.upsert(
+            self.upsert_with_evidence(
                 format!("financial-theft:{session_ref}"),
                 "Possible financial theft activity",
                 "High",
@@ -2024,13 +2117,14 @@ impl LabState {
                     if high_value { "the amount met the lab's high-value review threshold" } else { "the recipient was not observed in earlier retained transfers" }
                 ),
                 failed + 2,
+                Some(evidence_ids),
             );
         }
     }
 
     fn detect_application_exhaustion(&mut self, event: &Event) {
         let recent: Vec<_> = self
-            .events
+            .http_rule_events
             .iter()
             .filter(|item| {
                 item.kind == "http"
@@ -2236,7 +2330,7 @@ impl LabState {
             return;
         }
         let count = self
-            .events
+            .http_rule_events
             .iter()
             .filter(|item| {
                 item.source == event.source
@@ -2265,7 +2359,7 @@ impl LabState {
             return;
         };
         let related: Vec<_> = self
-            .events
+            .http_rule_events
             .iter()
             .filter(|item| {
                 item.kind == "http"
@@ -2300,7 +2394,7 @@ impl LabState {
             return;
         }
         let count = self
-            .events
+            .http_rule_events
             .iter()
             .filter(|item| {
                 item.source == event.source
@@ -2323,7 +2417,7 @@ impl LabState {
         let role_attempt =
             event.role_change_attempt || event.action.as_deref() == Some("role_change_attempt");
         let denials: Vec<_> = self
-            .events
+            .http_rule_events
             .iter()
             .filter(|item| {
                 item.source == event.source
@@ -2344,7 +2438,7 @@ impl LabState {
             return;
         }
         let role_attempts = self
-            .events
+            .http_rule_events
             .iter()
             .filter(|item| {
                 item.source == event.source
@@ -2354,7 +2448,7 @@ impl LabState {
             })
             .count();
         let related_count = self
-            .events
+            .http_rule_events
             .iter()
             .filter(|item| {
                 item.source == event.source
@@ -2390,7 +2484,7 @@ impl LabState {
         }
         let actor = event.actor.as_deref().unwrap_or("");
         let related: Vec<_> = self
-            .events
+            .http_rule_events
             .iter()
             .filter(|item| {
                 item.source == event.source
@@ -2435,7 +2529,7 @@ impl LabState {
             return;
         }
         let count = self
-            .events
+            .http_rule_events
             .iter()
             .filter(|item| {
                 item.source == event.source
@@ -2459,7 +2553,7 @@ impl LabState {
         };
         if event.action.as_deref() == Some("money_transfer") {
             let recent: Vec<_> = self
-                .events
+                .http_rule_events
                 .iter()
                 .filter(|item| {
                     item.source == event.source
@@ -2520,7 +2614,7 @@ impl LabState {
             }
         } else if event.action.as_deref() == Some("transfer_rejected") {
             let count = self
-                .events
+                .http_rule_events
                 .iter()
                 .filter(|item| {
                     item.source == event.source
@@ -2548,7 +2642,7 @@ impl LabState {
         let actor = event.actor.as_deref().unwrap_or("unknown");
         if event.action.as_deref() == Some("admin_export") {
             let recent: Vec<_> = self
-                .events
+                .http_rule_events
                 .iter()
                 .filter(|item| {
                     item.source == event.source
@@ -2580,7 +2674,7 @@ impl LabState {
             }
         } else if event.detail == "POST /admin/export" && event.status == Some(403) {
             let count = self
-                .events
+                .http_rule_events
                 .iter()
                 .filter(|item| {
                     item.source == event.source
@@ -2654,7 +2748,7 @@ impl LabState {
         };
         let mut seen_task_events: Vec<(String, String, u64)> = Vec::new();
         let count =
-            self.events
+            self.host_rule_events
                 .iter()
                 .filter(|item| {
                     if item.kind != "host"
@@ -2737,6 +2831,20 @@ impl LabState {
         evidence: String,
         count: usize,
     ) {
+        self.upsert_with_evidence(id, title, severity, event, evidence, count, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_with_evidence(
+        &mut self,
+        id: String,
+        title: &'static str,
+        severity: &'static str,
+        event: &Event,
+        evidence: String,
+        count: usize,
+        event_ids: Option<Vec<u64>>,
+    ) {
         let configured = self.rule_settings.get(rule_key(&id)).cloned();
         if configured.as_ref().is_some_and(|setting| !setting.enabled) {
             return;
@@ -2755,11 +2863,11 @@ impl LabState {
         } else {
             finding_mapping(&id)
         };
-        let event_ids = self.related_event_ids(&id, event);
+        let event_ids = event_ids.unwrap_or_else(|| self.related_event_ids(&id, event));
         let first_ms = event_ids
             .last()
             .and_then(|sequence| {
-                self.events
+                self.rule_events(&event.kind)
                     .iter()
                     .find(|item| item.sequence == *sequence)
                     .map(|item| item.at_ms)
@@ -2851,7 +2959,7 @@ impl LabState {
         } else {
             10_000
         };
-        self.events
+        self.rule_events(&event.kind)
             .iter()
             .enumerate()
             .filter(|(_, item)| {
@@ -2977,46 +3085,18 @@ impl LabState {
         (events, network_count - network_limit)
     }
 
-    fn snapshot(&self) -> Snapshot {
-        if let Err(error) = self.flush_archive() {
-            eprintln!("Could not refresh archived monitor totals: {error}");
-        }
+    fn snapshot(&self, stats: ArchiveStats) -> Snapshot {
         let (events, network_events_omitted) = self.live_event_window();
         let first_sequence = events.last().map(|event| event.sequence);
         let last_sequence = events.first().map(|event| event.sequence);
-        let archived_events = self
-            .archive
-            .as_ref()
-            .and_then(|archive| {
-                archive
-                    .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
-                    .ok()
-            })
-            .unwrap_or(0);
-        let archived_finding_updates = self
-            .archive
-            .as_ref()
-            .and_then(|archive| {
-                archive
-                    .query_row("SELECT COUNT(*) FROM finding_history", [], |row| row.get(0))
-                    .ok()
-            })
-            .unwrap_or(0);
-        let archive_first_sequence = self
-            .archive
-            .as_ref()
-            .and_then(|archive| {
-                archive
-                    .query_row("SELECT MIN(sequence) FROM events", [], |row| row.get(0))
-                    .ok()
-            })
-            .flatten();
         Snapshot {
             events,
+            event_sequences: None,
             findings: self.findings.iter().cloned().collect(),
             total_events: self.session_events,
             session_id: self.session_id.clone(),
             started_ms: self.started_ms,
+            monitor_started_ms: self.process_started_ms,
             server_time_ms: now_ms(),
             first_sequence,
             last_sequence,
@@ -3031,13 +3111,29 @@ impl LabState {
                 )
             }),
             persistence_enabled: self.archive.is_some(),
-            archived_events,
-            archived_finding_updates,
-            archive_first_sequence,
+            archived_events: stats.events,
+            archived_finding_updates: stats.finding_updates,
+            archive_first_sequence: stats.first_sequence,
             archive_errors: self.archive_errors + self.writer_errors.load(Ordering::Relaxed),
+            archive_bytes: stats.bytes,
             analysis_window_events: self.events.len(),
             network_events_omitted,
+            capture_degraded: self.capture_degraded(),
+            sensor_heartbeats: self.sensor_heartbeats.values().cloned().collect(),
         }
+    }
+
+    fn capture_degraded(&self) -> bool {
+        std::env::var_os("AUTHLENS_EXPECT_SENSORS").is_some()
+            && ["vmnet8", "windows-events"].iter().any(|sensor| {
+                self.sensor_heartbeats.get(*sensor).is_none_or(|heartbeat| {
+                    now_ms().saturating_sub(heartbeat.received_ms) > 60_000
+                        || heartbeat.read_errors.unwrap_or_default() > 0
+                        || heartbeat
+                            .oldest_queued_ms
+                            .is_some_and(|oldest| now_ms().saturating_sub(oldest) > 60_000)
+                })
+            })
     }
 
     fn event_page(&self, query: EventPageQuery) -> io::Result<EventPage> {
@@ -3053,9 +3149,18 @@ impl LabState {
             Some(query.session_id.unwrap_or_else(|| self.session_id.clone()))
         };
         let text = query.query.filter(|value| !value.trim().is_empty());
-        let mut statement = archive
-            .prepare(
-                "SELECT json FROM events WHERE sequence < ?1 AND sequence >= ?2
+        let sql = if session_id.is_some()
+            && query.source.is_none()
+            && query.kind.is_none()
+            && query.destination.is_none()
+            && query.from_ms.is_none()
+            && query.to_ms.is_none()
+            && text.is_none()
+        {
+            "SELECT json FROM events WHERE sequence < ?1 AND sequence >= ?2
+             AND json_extract(json, '$.monitorSessionId') = ?3 ORDER BY sequence DESC LIMIT ?10"
+        } else {
+            "SELECT json FROM events WHERE sequence < ?1 AND sequence >= ?2
             AND (?3 IS NULL OR json_extract(json, '$.monitorSessionId') = ?3)
             AND (?4 IS NULL OR json_extract(json, '$.source') = ?4)
             AND (?5 IS NULL OR json_extract(json, '$.kind') = ?5)
@@ -3079,9 +3184,9 @@ impl LabState {
                 instr(lower(coalesce(json_extract(json, '$.hostChannel'), '')), lower(?9)) > 0 OR
                 instr(lower(coalesce(json_extract(json, '$.sessionRef'), '')), lower(?9)) > 0
             ))
-            ORDER BY sequence DESC LIMIT ?10",
-            )
-            .map_err(io::Error::other)?;
+            ORDER BY sequence DESC LIMIT ?10"
+        };
+        let mut statement = archive.prepare(sql).map_err(io::Error::other)?;
         let rows = statement
             .query_map(
                 params![
@@ -3719,6 +3824,8 @@ impl LabState {
             assets,
             archive_errors: self.archive_errors + self.writer_errors.load(Ordering::Relaxed),
             active_session_id: self.session_id.clone(),
+            sensor_heartbeats: Vec::new(),
+            expect_sensors: std::env::var_os("AUTHLENS_EXPECT_SENSORS").is_some(),
         })
     }
 
@@ -3846,6 +3953,8 @@ impl LabState {
         self.started_ms = now;
         self.events.clear();
         self.live_signal_events.clear();
+        self.http_rule_events.clear();
+        self.host_rule_events.clear();
         self.findings.clear();
         self.network_scan_windows.clear();
         self.capture_sessions()?
@@ -3913,6 +4022,7 @@ impl LabState {
             _ => VecDeque::new(),
         };
         self.rebuild_live_signal_events();
+        self.reload_rule_events()?;
         self.rebuild_network_scan_windows();
         Ok(summary)
     }
@@ -4277,12 +4387,121 @@ impl LabState {
     }
 }
 
-async fn snapshot(State(state): State<Shared>) -> impl IntoResponse {
-    let data = state.lock().expect("lab state mutex poisoned").snapshot();
+fn open_archive_reader(path: &PathBuf) -> io::Result<Connection> {
+    let archive = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(io::Error::other)?;
+    archive
+        .busy_timeout(Duration::from_secs(5))
+        .map_err(io::Error::other)?;
+    archive.execute_batch("BEGIN").map_err(io::Error::other)?;
+    Ok(archive)
+}
+
+fn read_archive_stats(path: &PathBuf) -> io::Result<ArchiveStats> {
+    let archive = open_archive_reader(path)?;
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let bytes = fs::metadata(path)?.len() + fs::metadata(wal).map(|file| file.len()).unwrap_or(0);
+    archive
+        .query_row(
+            "SELECT (SELECT COALESCE(SUM(event_count), 0) FROM capture_sessions),
+                (SELECT COUNT(*) FROM finding_history), (SELECT MIN(sequence) FROM events)",
+            [],
+            |row| {
+                Ok(ArchiveStats {
+                    events: row.get(0)?,
+                    finding_updates: row.get(1)?,
+                    first_sequence: row.get(2)?,
+                    bytes,
+                })
+            },
+        )
+        .map_err(io::Error::other)
+}
+
+async fn with_archive_reader<T: Send + 'static>(
+    state: Shared,
+    read: impl FnOnce(LabState) -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let (path, session_id, archive_errors) = {
+        let lab = state.lock().expect("lab state mutex poisoned");
+        (
+            lab.archive_path
+                .clone()
+                .ok_or_else(|| io::Error::other("archive unavailable"))?,
+            lab.session_id.clone(),
+            lab.archive_errors + lab.writer_errors.load(Ordering::Relaxed),
+        )
+    };
+    tokio::task::spawn_blocking(move || {
+        read(LabState {
+            session_id,
+            archive_errors,
+            archive: Some(open_archive_reader(&path)?),
+            ..LabState::default()
+        })
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+async fn snapshot(
+    State(state): State<Shared>,
+    Query(query): Query<LiveQuery>,
+) -> impl IntoResponse {
+    let (path, cache) = {
+        let lab = state.lock().expect("lab state mutex poisoned");
+        (lab.archive_path.clone(), Arc::clone(&lab.archive_stats))
+    };
+    let stats = tokio::task::spawn_blocking(move || {
+        let mut cached = cache.lock().expect("archive stats mutex poisoned");
+        if let Some(path) = path
+            && cached
+                .as_ref()
+                .is_none_or(|(updated, _)| updated.elapsed() >= Duration::from_secs(5))
+        {
+            match read_archive_stats(&path) {
+                Ok(stats) => *cached = Some((Instant::now(), stats)),
+                Err(error) => eprintln!("Could not refresh archive totals: {error}"),
+            }
+        }
+        cached.map(|(_, stats)| stats).unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+    let mut data = state
+        .lock()
+        .expect("lab state mutex poisoned")
+        .snapshot(stats);
+    if let Some(after) = query.after.filter(|_| {
+        query.session_id.as_deref() == Some(data.session_id.as_str())
+            && query.monitor_started_ms == Some(data.monitor_started_ms)
+    }) {
+        data.event_sequences = Some(data.events.iter().map(|event| event.sequence).collect());
+        data.events.retain(|event| event.sequence > after);
+    }
     (
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
         Json(data),
     )
+}
+
+async fn sensor_heartbeat(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(mut heartbeat): Json<SensorHeartbeat>,
+) -> Result<StatusCode, StatusCode> {
+    require_token(&headers)?;
+    if !matches!(heartbeat.sensor.as_str(), "vmnet8" | "windows-events") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    heartbeat.received_ms = now_ms();
+    state
+        .lock()
+        .expect("lab state mutex poisoned")
+        .sensor_heartbeats
+        .insert(heartbeat.sensor.clone(), heartbeat);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 type ApiResult<T> = Result<Json<T>, (StatusCode, String)>;
@@ -4455,10 +4674,8 @@ async fn archive_events(
     {
         return Err((StatusCode::BAD_REQUEST, "Invalid archive search".to_owned()));
     }
-    state
-        .lock()
-        .expect("lab state mutex poisoned")
-        .event_page(query)
+    with_archive_reader(state, move |lab| lab.event_page(query))
+        .await
         .map(Json)
         .map_err(storage_error)
 }
@@ -4625,22 +4842,25 @@ async fn update_rule_config(
 }
 
 async fn operational_health(State(state): State<Shared>) -> ApiResult<OperationalHealth> {
-    state
+    let mut health = with_archive_reader(state.clone(), |lab| lab.operational_health())
+        .await
+        .map_err(storage_error)?;
+    health.sensor_heartbeats = state
         .lock()
         .expect("lab state mutex poisoned")
-        .operational_health()
-        .map(Json)
-        .map_err(storage_error)
+        .sensor_heartbeats
+        .values()
+        .cloned()
+        .collect();
+    Ok(Json(health))
 }
 
 async fn capture_report(
     State(state): State<Shared>,
     Path(id): Path<String>,
 ) -> ApiResult<CaptureReport> {
-    state
-        .lock()
-        .expect("lab state mutex poisoned")
-        .capture_report(&id)
+    with_archive_reader(state, move |lab| lab.capture_report(&id))
+        .await
         .map(Json)
         .map_err(|error| match error.kind() {
             io::ErrorKind::NotFound => (StatusCode::NOT_FOUND, error.to_string()),
@@ -4915,6 +5135,7 @@ async fn main() -> std::io::Result<()> {
     let dist = std::env::var("AUTHLENS_WEB_DIST").unwrap_or_else(|_| "web/dist".to_owned());
     let monitor = Router::new()
         .route("/api/live", get(snapshot))
+        .route("/api/sensors/heartbeat", post(sensor_heartbeat))
         .route("/api/events", get(archive_events))
         .route("/api/hunts", get(list_hunts).post(create_hunt))
         .route("/api/hunts/{id}", patch(update_hunt).delete(remove_hunt))
@@ -5397,6 +5618,56 @@ mod tests {
     }
 
     #[test]
+    fn bulk_flows_do_not_displace_the_events_behind_a_sign_in_finding() {
+        let mut lab = LabState::default();
+        let when = 1_800_000;
+        for step in 0..4 {
+            let mut sign_in = event(when + step, "192.0.2.10", "http", "POST /login", 8080, None);
+            sign_in.actor = Some("analyst".to_owned());
+            sign_in.action = Some(
+                if step == 3 {
+                    "login_success"
+                } else {
+                    "login_failed"
+                }
+                .to_owned(),
+            );
+            sign_in.session_ref = (step == 3).then(|| "synthetic-session".to_owned());
+            lab.record(sign_in);
+        }
+        for _ in 0..MAX_ANALYSIS_EVENTS {
+            lab.record(event(
+                when + 4,
+                "192.0.2.20",
+                "network",
+                "Observed flow",
+                443,
+                None,
+            ));
+        }
+        assert!(lab.events.iter().all(|event| event.kind == "network"));
+
+        let mut action = event(
+            when + 5,
+            "192.0.2.11",
+            "http",
+            "Account activity",
+            8080,
+            None,
+        );
+        action.actor = Some("analyst".to_owned());
+        action.action = Some("cross_account_read".to_owned());
+        action.session_ref = Some("synthetic-session".to_owned());
+        lab.record(action);
+        let finding = lab
+            .findings
+            .iter()
+            .find(|finding| finding.id == "risky-action:synthetic-session")
+            .unwrap();
+        assert_eq!(finding.event_ids, vec![lab.total_events, 4, 3, 2, 1]);
+    }
+
+    #[test]
     fn archive_survives_live_window_and_restart() {
         let path = std::env::temp_dir().join(format!(
             "authlens-archive-{}.sqlite3",
@@ -5436,7 +5707,7 @@ mod tests {
         lab.flush_archive().unwrap();
         drop(lab);
         let mut restored = LabState::load(path.clone()).unwrap();
-        let restored_snapshot = restored.snapshot();
+        let restored_snapshot = restored.snapshot(read_archive_stats(&path).unwrap());
         assert_eq!(restored_snapshot.events.len(), 520);
         assert_eq!(restored_snapshot.first_sequence, Some(1));
         assert_eq!(restored_snapshot.last_sequence, Some(520));

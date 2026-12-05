@@ -58,6 +58,7 @@ LAST_COLLECTOR_ERROR = None
 NEXT_OUTBOX_RETRY = 0.0
 OUTBOX_RETRY_DELAY = 1.0
 LAST_OUTBOX_CHECK = 0.0
+NEXT_HEARTBEAT = 0.0
 
 
 def outbox_connection():
@@ -72,14 +73,38 @@ def outbox_connection():
     return connection
 
 
-def post_batch(events):
+def post_metadata(path, payload):
     request = Request(
-        "http://127.0.0.1:3000/api/network-events",
-        data=json.dumps({"events": events}, separators=(",", ":")).encode("utf-8"),
+        "http://127.0.0.1:3000" + path,
+        data=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
         headers={"Content-Type": "application/json", "x-lab-token": TOKEN},
         method="POST",
     )
     with urlopen(request, timeout=2):
+        pass
+
+
+def send_heartbeat():
+    global NEXT_HEARTBEAT
+    now = time.monotonic()
+    if now < NEXT_HEARTBEAT:
+        return
+    NEXT_HEARTBEAT = now + 15.0
+    try:
+        connection = outbox_connection()
+        try:
+            pending = connection.execute("SELECT COUNT(*) FROM pending_batches").fetchone()[0]
+            head = connection.execute(
+                "SELECT json_extract(payload, '$[0].observedAtMs') FROM pending_batches ORDER BY id LIMIT 1"
+            ).fetchone()
+        finally:
+            connection.close()
+        post_metadata("/api/sensors/heartbeat", {
+            "sensor": "vmnet8",
+            "pendingBatches": pending,
+            "oldestQueuedMs": head[0] if head else None,
+        })
+    except (OSError, sqlite3.Error):
         pass
 
 
@@ -106,7 +131,7 @@ def drain_outbox(max_batches=8):
             return
         batch_id, payload = row
         try:
-            post_batch(json.loads(payload))
+            post_metadata("/api/network-events", {"events": json.loads(payload)})
         except (OSError, ValueError) as error:
             message = str(error)
             if message != LAST_COLLECTOR_ERROR:
@@ -340,6 +365,7 @@ def capture_cycle():
             endian, fraction_divisor = formats[header[:4]]
             while process.poll() is None:
                 maybe_drain_outbox()
+                send_heartbeat()
                 position = stream.tell()
                 record = stream.read(16)
                 if len(record) < 16:

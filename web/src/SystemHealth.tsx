@@ -3,7 +3,8 @@ import './SystemHealth.css'
 
 type Sensor = { name: string; sensorSessionId: string; source: string; eventCount: number; firstSequence: number; lastSequence: number; sequenceGaps: number; lastSeenMs: number; status: 'active' | 'quiet' | 'stale' }
 type Asset = { address: string; roles: string; eventCount: number; firstSeenMs: number; lastSeenMs: number; protocols: string }
-type Health = { sensors: Sensor[]; assets: Asset[]; archiveErrors: number; activeSessionId: string }
+type SensorHeartbeat = { sensor: string; receivedMs: number; pendingBatches?: number; oldestQueuedMs?: number; readErrors?: number }
+type Health = { sensors: Sensor[]; assets: Asset[]; archiveErrors: number; activeSessionId: string; sensorHeartbeats?: SensorHeartbeat[]; expectSensors?: boolean }
 type SensorFilter = 'all' | Sensor['status']
 
 const observedAt = (value: number) => new Date(value).toLocaleString()
@@ -81,6 +82,18 @@ export default function SystemHealth() {
         <div className="system-sensor-refresh"><span role="status">{message || (checking ? `Checking · last update ${lastChecked}` : `Updated ${lastChecked}`)}</span><button type="button" onClick={() => setRefreshToken(value => value + 1)} disabled={checking}>{checking ? 'Refreshing…' : 'Refresh'}</button></div>
       </div>
       {message && <p className="system-health-notice" role="status">Showing the last successful health snapshot. {message}</p>}
+      {health.expectSensors && <div className="system-health-notice" aria-label="Collector heartbeats">
+        {([['vmnet8', 'VMnet8'], ['windows-events', 'Windows events']] as const).map(([id, label]) => {
+          const heartbeat = health.sensorHeartbeats?.find(item => item.sensor === id)
+          const stale = !heartbeat || (updatedAt ?? 0) - heartbeat.receivedMs > 60_000
+          return <div key={id}>
+            <strong>{label}</strong> · {stale ? 'Heartbeat overdue' : 'Heartbeat ' + observedAt(heartbeat.receivedMs)}
+            {heartbeat?.pendingBatches != null && <> · {heartbeat.pendingBatches} queued batches</>}
+            {heartbeat?.oldestQueuedMs != null && <> · Oldest queued observation {observedAt(heartbeat.oldestQueuedMs)}</>}
+            {Boolean(heartbeat?.readErrors) && <> · {heartbeat?.readErrors} channel read errors</>}
+          </div>
+        })}
+      </div>}
       <div className="system-sensor-controls">
         <div className="system-sensor-filters" role="group" aria-label="Filter sensors by status">
           {filters.map(filter => {

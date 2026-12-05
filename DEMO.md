@@ -34,7 +34,7 @@ Prerequisites: Docker Desktop in Linux-container mode, Node.js 22+, Rust with th
 
    The four TCP ports and six distinct missing paths should create separate findings. Allow a few seconds for the monitor to refresh. This public demo does not use a vulnerable bank or real credentials.
 
-3. In the monitor, open a finding and choose **View related events**. Return to all events and select **Download .evtx**. The export contains the current retained window, up to 1,500 events; the cumulative **Events observed** counter can be larger.
+3. In the monitor, open a finding and choose **View related events**. Return to all events and select **Download capture .evtx**. Download each numbered part to export the archived capture as it stood when you started the download. Open each part separately in the analyzer.
 4. Open `http://localhost:3000/` for the analyzer built with this monitor and upload the downloaded `.evtx`. The investigation event count should match the number reported by the download message. Its finding count can differ because the offline analyzer and live monitor apply different rules.
 5. In the same PowerShell window used for startup, run `docker compose down` to stop the public lab. Its named volume keeps monitor evidence for the next run. `docker compose down -v` would remove that evidence.
 
