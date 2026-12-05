@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useRef, useState } from 'react'
 import { activityBuckets, activityLabel } from './liveActivity.ts'
 import ArchiveSearch from './ArchiveSearch.tsx'
 import DetectionCoverage from './DetectionCoverage.tsx'
@@ -45,6 +45,7 @@ type LiveEvent = {
   dnsType?: string
   bytesSent?: number
   bytesReceived?: number
+  packetCount?: number
   sqlInjectionSignal?: boolean
   cookieAnomaly?: boolean
   roleChangeAttempt?: boolean
@@ -88,6 +89,7 @@ type Snapshot = {
   archiveFirstSequence?: number | null
   archiveErrors?: number
   analysisWindowEvents?: number
+  networkEventsOmitted?: number
 }
 
 type EventPage = { events: LiveEvent[]; hasMore: boolean }
@@ -122,6 +124,41 @@ function matchesQuery(event: LiveEvent, query: string) {
     }
     return [event.source, event.destinationIp, event.detail, event.port, event.status, event.action, event.actor, event.target, event.outcome, event.reason, event.userAgent, event.sourceSensor, event.protocol, event.dnsQuery, event.dnsType].join(' ').toLowerCase().includes(term)
   })
+}
+
+type StreamEvent = { event: LiveEvent; sequence: number }
+type StreamEntry =
+  | { type: 'event'; event: LiveEvent; sequence: number }
+  | { type: 'flow'; key: string; events: StreamEvent[] }
+
+function buildStreamEntries(events: StreamEvent[], showRawFlows: boolean): StreamEntry[] {
+  const rows: StreamEntry[] = []
+  const groups = new Map<string, Extract<StreamEntry, { type: 'flow' }>>()
+  for (const item of events) {
+    const { event } = item
+    if (showRawFlows || event.kind !== 'network') {
+      rows.push({ type: 'event', ...item })
+      continue
+    }
+    const key = [
+      event.source,
+      event.destinationIp ?? event.target ?? '',
+      event.protocol ?? '',
+      event.direction ?? '',
+      event.sourceSensor ?? '',
+      Math.floor(event.atMs / 5000),
+    ].join('|')
+    let group = groups.get(key)
+    if (!group) {
+      group = { type: 'flow', key, events: [] }
+      groups.set(key, group)
+      rows.push(group)
+    }
+    group.events.push(item)
+  }
+  return rows.flatMap(row => row.type === 'flow' && row.events.length === 1
+    ? [{ type: 'event' as const, ...row.events[0] }]
+    : [row])
 }
 
 function Icon({ name, size = 18 }: { name: 'download' | 'external' | 'search' | 'pause' | 'play' | 'close' | 'overview' | 'findings' | 'events' | 'rules' | 'assets' | 'reports' | 'captures' | 'exposure'; size?: number }) {
@@ -197,6 +234,8 @@ export default function LiveLab() {
   const [query, setQuery] = useState('')
   const [kindFilter, setKindFilter] = useState('all')
   const [resultFilter, setResultFilter] = useState('all')
+  const [showRawFlows, setShowRawFlows] = useState(false)
+  const [expandedFlowGroup, setExpandedFlowGroup] = useState<string | null>(null)
   const [findingQuery, setFindingQuery] = useState('')
   const [findingSeverity, setFindingSeverity] = useState('all')
   const [findingStatus, setFindingStatus] = useState('all')
@@ -373,6 +412,9 @@ export default function LiveLab() {
     if (resultFilter === 'icmp-allowed' && (event.kind !== 'icmp' || event.outcome !== 'Allowed')) return false
     return !normalizedQuery || matchesQuery(event, normalizedQuery)
   }) ?? []
+  const streamEntries = buildStreamEntries(shown, showRawFlows)
+  const rawFlowCount = shown.filter(({ event }) => event.kind === 'network').length
+  const flowBurstCount = streamEntries.filter(entry => entry.type === 'flow').length
   const shownSources = new Set(shown.map(({ event }) => event.source)).size
   const shownAttention = shown.filter(({ event }) => (event.status ?? 0) >= 400 || event.outcome === 'Blocked').length
 
@@ -569,38 +611,64 @@ export default function LiveLab() {
       </div></>}
       {activeView === 'operations' && <section className="live-operations" aria-label="Finding triage and live event stream">
         <section className="live-panel live-stream-panel" aria-labelledby="stream-title">
-          <div className="live-panel-heading"><div><span className="live-kicker">LIVE TELEMETRY</span><h2 id="stream-title">Event stream</h2></div><div className="live-stream-meta"><span>{focusedFinding ? shown.length.toLocaleString() + ' related · ' + shownSources + ' sources' : shown.length.toLocaleString() + ' shown · ' + (visible?.events.length.toLocaleString() ?? 0) + ' retained · ' + shownAttention + ' attention'}</span>{!frozen && recentBatch && <strong role="status">{'+' + recentBatch.count + ' new'}</strong>}</div></div>
+          <div className="live-panel-heading"><div><span className="live-kicker">LIVE TELEMETRY</span><h2 id="stream-title">Event stream</h2></div><div className="live-stream-meta"><span>{focusedFinding ? shown.length.toLocaleString() + ' related · ' + shownSources + ' sources' : shown.length.toLocaleString() + ' events · ' + (showRawFlows ? rawFlowCount.toLocaleString() + ' raw flows' : flowBurstCount.toLocaleString() + ' flow bursts') + ' · ' + (visible?.events.length.toLocaleString() ?? 0) + ' retained · ' + shownAttention + ' attention'}</span>{!frozen && recentBatch && <strong role="status">{'+' + recentBatch.count + ' new'}</strong>}</div></div>
           <div className="live-stream-toolbar">
             <label className="live-search"><Icon name="search" size={17} /><input value={query} onChange={event => setQuery(event.target.value)} placeholder="Search source:, destination:, actor:, action:, protocol:" aria-label="Search events" /></label>
             <select value={kindFilter} onChange={event => setKindFilter(event.target.value)} aria-label="Filter event type"><option value="all">All types</option><option value="http">HTTP</option><option value="connection">TCP</option><option value="network">Network flows</option><option value="dns">DNS</option><option value="icmp">ICMP</option><option value="host">Windows host</option></select>
             <select value={resultFilter} onChange={event => setResultFilter(event.target.value)} aria-label="Filter result"><option value="all">All results</option><option value="ok">HTTP below 400</option><option value="error">HTTP 4xx / 5xx</option><option value="accepted">TCP accepted</option><option value="icmp-blocked">ICMP blocked</option><option value="icmp-allowed">ICMP allowed</option></select>
+            <button className={'live-flow-mode ' + (showRawFlows ? 'is-active' : '')} type="button" aria-pressed={showRawFlows} onClick={() => { setShowRawFlows(value => !value); setExpandedFlowGroup(null) }}>{showRawFlows ? 'Group flows' : 'Raw flows (' + rawFlowCount.toLocaleString() + ')'}</button>
             <button className={'live-freeze ' + (frozen ? 'is-frozen' : '')} type="button" onClick={() => { if (frozen && activeViewRef.current === 'operations') setNewEventCount(0); setFrozen(frozen ? null : data ? { snapshot: data, atMs: Date.now() } : null) }} disabled={!data}><Icon name={frozen ? 'play' : 'pause'} size={16} />{frozen ? 'Resume live' + (unseen ? ' · ' + unseen + ' new' : '') : 'Freeze view'}</button>
           </div>
+          {!showRawFlows && rawFlowCount > 0 && <div className="live-flow-group-note">Network flows are grouped into five-second bursts for readability. Expand a burst to inspect its retained raw flows.</div>}
+          {(visible?.networkEventsOmitted ?? 0) > 0 && <div className="live-flow-sample-note" role="status">{visible?.networkEventsOmitted?.toLocaleString()} recent network-flow records are outside this live window. The complete capture remains available in Archive search.</div>}
           {focusedFinding && <div className="live-evidence-filter" role="status"><span><strong>{focusedFinding.title}</strong> · {evidenceStatus}{newEventCount > 0 ? ' · ' + newEventCount.toLocaleString() + ' new live events' : ''}</span><button type="button" onClick={clearFindingEvents}>Show live stream</button></div>}
           <div className="live-table-scroll" role="region" aria-label="Latest live events" tabIndex={0}>
             <table>
               <thead><tr><th>Time</th><th>Type</th><th>Signal</th><th>Source → target</th><th>Result</th></tr></thead>
-              <tbody>{shown.length ? shown.map(({ event, sequence }, index) => <tr
-                key={sequence}
-                className={!frozen && recentBatch && sequence >= recentBatch.first && sequence <= recentBatch.last ? 'live-row-new' : ''}
-                style={{ animationDelay: Math.min(index, 6) * 55 + 'ms' }}
-                onClick={() => openDetail({ type: 'event', value: event })}
-                onKeyDown={key => { if (key.key === 'Enter' || key.key === ' ') { key.preventDefault(); openDetail({ type: 'event', value: event }) } }}
-                tabIndex={0}
-                aria-label={'Open full details for ' + activityLabel(event) + ' from ' + event.source}
-              >
-                <td>{formatTime(event.atMs)}</td>
-                <td><span className={'live-event-kind is-' + event.kind}>{event.kind === 'connection' ? 'TCP' : event.kind === 'network' ? 'FLOW' : event.kind.toUpperCase()}</span></td>
-                <td>
-                  <strong className="live-activity-name">{activityLabel(event)}</strong>
-                  {event.action && <small className="live-activity-request">{event.detail}</small>}
-                  {event.sqlInjectionSignal && <small className="live-activity-request">SQL injection pattern matched; values withheld</small>}
-                  {event.actor && <small className="live-activity-context">Actor · {event.actor}{event.actorRole ? ' · ' + event.actorRole : ''}{event.target ? ' → ' + event.target : ''}</small>}
-                  {!event.actor && event.sourceSensor && <small className="live-activity-context">{event.sourceSensor}</small>}
-                </td>
-                <td><span className="live-event-route"><strong>{event.source}</strong><i aria-hidden="true">→</i><span title={event.destinationIp || event.target || undefined}>{event.destinationIp || event.target || '—'}</span></span></td>
-                <td><div className="live-result-cell"><span className={'live-result ' + ((event.status ?? 0) >= 400 || (event.kind === 'icmp' && event.outcome === 'Blocked') ? 'is-error' : '')}>{resultLabel(event)}</span><span className="live-row-details" aria-hidden="true">›</span></div></td>
-              </tr>) : <tr><td colSpan={5} className="live-empty-cell">{focusedFinding && focusedEvents === null ? 'Loading archived evidence…' : focusedFinding ? 'No archived events are available for this finding.' : visible?.events.length ? 'No events match these filters.' : 'Waiting for traffic to the lab target.'}</td></tr>}</tbody>
+              <tbody>{streamEntries.length ? streamEntries.map((entry, index) => {
+                if (entry.type === 'flow') {
+                  const newest = Math.max(...entry.events.map(item => item.event.atMs))
+                  const oldest = Math.min(...entry.events.map(item => item.event.atMs))
+                  const sample = entry.events[0].event
+                  const ports = [...new Set(entry.events.map(item => item.event.port).filter(port => port > 0))].sort((a, b) => a - b)
+                  const packetCount = entry.events.reduce((sum, item) => sum + (item.event.packetCount ?? 1), 0)
+                  const expanded = expandedFlowGroup === entry.key
+                  const isNew = !frozen && recentBatch && entry.events.some(item => item.sequence >= recentBatch.first && item.sequence <= recentBatch.last)
+                  const bucketSeconds = Math.max(1, Math.ceil((newest - oldest) / 1000))
+                  return <Fragment key={entry.key}>
+                    <tr className={'live-flow-summary ' + (isNew ? 'live-row-new' : '')} style={{ animationDelay: Math.min(index, 6) * 55 + 'ms' }}>
+                      <td>{formatTime(newest)}<small className="live-flow-time-range">to {formatTime(oldest)}</small></td>
+                      <td><span className="live-event-kind is-network">FLOW</span></td>
+                      <td><strong className="live-activity-name">{sample.protocol ?? 'Network'} flow burst</strong><small className="live-activity-context">{entry.events.length.toLocaleString()} flows · {ports.length.toLocaleString()} destination ports · {packetCount.toLocaleString()} packets in {bucketSeconds}s</small><small className="live-activity-context">Ports {ports.slice(0, 8).join(', ') || 'not reported'}{ports.length > 8 ? ' · +' + (ports.length - 8).toLocaleString() + ' more' : ''}</small></td>
+                      <td><span className="live-event-route"><strong>{sample.source}</strong><i aria-hidden="true">→</i><span title={sample.destinationIp || sample.target || undefined}>{sample.destinationIp || sample.target || '—'}</span></span></td>
+                      <td><button className="live-flow-expand" type="button" aria-expanded={expanded} onClick={() => setExpandedFlowGroup(expanded ? null : entry.key)}>{expanded ? 'Hide flows' : 'Inspect ' + entry.events.length.toLocaleString()}</button></td>
+                    </tr>
+                    {expanded && <tr className="live-flow-expanded-row"><td colSpan={5}><section className="live-flow-expanded"><div className="live-flow-expanded-heading"><strong>Raw flow records</strong><span>{entry.events.length.toLocaleString()} retained · click a record for full details</span></div><div className="live-flow-expanded-list">{entry.events.map(({ event, sequence }) => <button key={sequence} type="button" onClick={() => openDetail({ type: 'event', value: event })}><span>{formatTime(event.atMs)}</span><strong>{event.protocol ?? 'Network'} {event.sourcePort ?? '—'} → {event.port || '—'}</strong><span>{event.outcome ?? resultLabel(event)}</span><span>#{sequence.toLocaleString()}</span></button>)}</div></section></td></tr>}
+                  </Fragment>
+                }
+                const { event, sequence } = entry
+                return <tr
+                  key={sequence}
+                  className={!frozen && recentBatch && sequence >= recentBatch.first && sequence <= recentBatch.last ? 'live-row-new' : ''}
+                  style={{ animationDelay: Math.min(index, 6) * 55 + 'ms' }}
+                  onClick={() => openDetail({ type: 'event', value: event })}
+                  onKeyDown={key => { if (key.key === 'Enter' || key.key === ' ') { key.preventDefault(); openDetail({ type: 'event', value: event }) } }}
+                  tabIndex={0}
+                  aria-label={'Open full details for ' + activityLabel(event) + ' from ' + event.source}
+                >
+                  <td>{formatTime(event.atMs)}</td>
+                  <td><span className={'live-event-kind is-' + event.kind}>{event.kind === 'connection' ? 'TCP' : event.kind === 'network' ? 'FLOW' : event.kind.toUpperCase()}</span></td>
+                  <td>
+                    <strong className="live-activity-name">{activityLabel(event)}</strong>
+                    {event.action && <small className="live-activity-request">{event.detail}</small>}
+                    {event.sqlInjectionSignal && <small className="live-activity-request">SQL injection pattern matched; values withheld</small>}
+                    {event.actor && <small className="live-activity-context">Actor · {event.actor}{event.actorRole ? ' · ' + event.actorRole : ''}{event.target ? ' → ' + event.target : ''}</small>}
+                    {!event.actor && event.sourceSensor && <small className="live-activity-context">{event.sourceSensor}</small>}
+                  </td>
+                  <td><span className="live-event-route"><strong>{event.source}</strong><i aria-hidden="true">→</i><span title={event.destinationIp || event.target || undefined}>{event.destinationIp || event.target || '—'}</span></span></td>
+                  <td><div className="live-result-cell"><span className={'live-result ' + ((event.status ?? 0) >= 400 || (event.kind === 'icmp' && event.outcome === 'Blocked') ? 'is-error' : '')}>{resultLabel(event)}</span><span className="live-row-details" aria-hidden="true">›</span></div></td>
+                </tr>
+              }) : <tr><td colSpan={5} className="live-empty-cell">{focusedFinding && focusedEvents === null ? 'Loading archived evidence…' : focusedFinding ? 'No archived events are available for this finding.' : visible?.events.length ? 'No events match these filters.' : 'Waiting for traffic to the lab target.'}</td></tr>}</tbody>
             </table>
           </div>
         </section>

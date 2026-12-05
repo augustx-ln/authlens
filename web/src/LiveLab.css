@@ -197,6 +197,10 @@
 .live-search input::placeholder { color: var(--live-muted); }
 .live-stream-toolbar select, .live-freeze { min-height: 39px; padding: 0 12px; border: 1px solid var(--live-border); border-radius: 9px; background: #0e1a23; color: var(--live-text); font-size: 12px; }
 .live-stream-toolbar select { min-width: 115px; }
+.live-flow-mode, .live-flow-expand { min-height: 39px; padding: 0 12px; border: 1px solid var(--live-border); border-radius: 9px; background: #11212b; color: var(--live-secondary); font: inherit; font-size: 12px; cursor: pointer; }
+.live-flow-mode:hover, .live-flow-mode.is-active, .live-flow-expand:hover { border-color: #3d8d77; color: var(--live-mint); }
+.live-flow-group-note { padding: 8px 16px; border-bottom: 1px solid var(--live-soft-border); background: #10242a; color: var(--live-muted); font-size: 11px; line-height: 1.45; }
+.live-flow-sample-note { padding: 8px 16px; border-bottom: 1px solid #52613e; background: #242b22; color: #e7d6a2; font-size: 11px; line-height: 1.45; }
 .live-freeze { margin-left: auto; }
 .live-freeze:hover:not(:disabled), .live-freeze.is-frozen { border-color: #3d8d77; color: var(--live-mint); }
 .live-freeze:disabled { opacity: .55; cursor: not-allowed; }
@@ -234,6 +238,20 @@
 .live-table-scroll tbody tr[tabindex="0"] { cursor: pointer; }
 .live-table-scroll tbody tr:hover, .live-table-scroll tbody tr:focus-visible { background: #1b2d39; }
 .live-table-scroll tbody tr.live-row-new { animation: live-row-enter 3.6s ease-out both; }
+.live-table-scroll tbody tr.live-flow-summary { background: #12242d; }
+.live-table-scroll tbody tr.live-flow-summary:hover { background: #19323b; }
+.live-flow-time-range { display: block; margin-top: 3px; color: var(--live-muted); font-size: 10px; }
+.live-flow-expand { min-height: 30px; white-space: nowrap; }
+.live-flow-expanded-row > td { padding: 0 !important; background: #0e1a23; }
+.live-flow-expanded { padding: 10px 14px 14px; }
+.live-flow-expanded-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 0 9px; color: var(--live-text); font-size: 11px; }
+.live-flow-expanded-heading span { color: var(--live-muted); font-weight: 400; }
+.live-flow-expanded-list { max-height: 260px; overflow: auto; border: 1px solid var(--live-border); border-radius: 8px; scrollbar-color: #45606d transparent; scrollbar-width: thin; }
+.live-flow-expanded-list button { display: grid; width: 100%; grid-template-columns: 100px minmax(160px, 1fr) minmax(80px, .7fr) 75px; gap: 12px; align-items: center; padding: 8px 10px; border: 0; border-bottom: 1px solid var(--live-soft-border); background: transparent; color: var(--live-secondary); text-align: left; font: inherit; font-size: 11px; cursor: pointer; }
+.live-flow-expanded-list button:last-child { border-bottom: 0; }
+.live-flow-expanded-list button:hover, .live-flow-expanded-list button:focus-visible { background: #1b2d39; color: var(--live-text); }
+.live-flow-expanded-list button strong { color: var(--live-text); font-weight: 620; }
+.live-flow-expanded-list button span:last-child { color: var(--live-muted); text-align: right; }
 @keyframes live-row-enter { 0% { background: #235044; opacity: .5; transform: translateY(-8px); } 14% { opacity: 1; transform: translateY(0); } 70% { background: #1b3d35; } 100% { background: transparent; } }
 .live-table-scroll .live-empty-cell { padding: 38px 18px; text-align: center; color: var(--live-muted); }
 .live-type { font-size: 11px; font-weight: 750; }
@@ -370,6 +388,12 @@
   .live-table-scroll td:nth-child(4) { grid-area: route; }
   .live-table-scroll td:last-child { grid-area: result; }
   .live-table-scroll .live-empty-cell { padding: 28px 12px; }
+  .live-flow-expanded-heading { align-items: flex-start; flex-direction: column; gap: 4px; }
+  .live-flow-expanded-list button { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; }
+  .live-flow-expanded-list button span:first-child { grid-column: 1; }
+  .live-flow-expanded-list button strong { grid-column: 1; }
+  .live-flow-expanded-list button span:nth-child(3) { grid-column: 1; }
+  .live-flow-expanded-list button span:last-child { grid-column: 2; grid-row: 1 / span 3; }
 }
 @media (max-width: 420px) {
   .live-metrics > div { padding: 13px; }

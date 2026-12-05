@@ -27,8 +27,10 @@ use tower_http::services::{ServeDir, ServeFile};
 type Shared = Arc<Mutex<LabState>>;
 const PORTS: std::ops::RangeInclusive<u16> = 8081..=8087;
 const MAX_EVENTS: usize = 1_500;
+const MAX_LIVE_NETWORK_EVENTS: usize = MAX_EVENTS / 3;
 const MAX_ANALYSIS_EVENTS: usize = 10_000;
 const MAX_FINDINGS: usize = 100;
+const MAX_NETWORK_EVENT_BATCH: usize = 250;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -166,7 +168,9 @@ enum ArchiveWrite {
 #[derive(Default)]
 struct LabState {
     events: VecDeque<Event>,
+    live_signal_events: VecDeque<Event>,
     findings: VecDeque<Finding>,
+    network_scan_windows: HashMap<String, NetworkScanWindow>,
     total_events: u64,
     session_events: u64,
     started_ms: u64,
@@ -178,6 +182,78 @@ struct LabState {
     writer_errors: Arc<AtomicU64>,
     sensor_events: HashSet<(String, u64)>,
     rule_settings: HashMap<String, RuleOverride>,
+}
+
+#[derive(Default)]
+struct NetworkScanWindow {
+    events: VecDeque<NetworkScanSample>,
+    ports: HashMap<u16, usize>,
+    destinations: HashMap<String, usize>,
+    last_finding_update_ms: u64,
+}
+
+struct NetworkScanSample {
+    at_ms: u64,
+    port: u16,
+    destination: Option<String>,
+}
+
+impl NetworkScanWindow {
+    fn observe(&mut self, event: &Event) -> (usize, usize, usize, bool) {
+        while self
+            .events
+            .front()
+            .is_some_and(|sample| event.at_ms.saturating_sub(sample.at_ms) > 30_000)
+        {
+            if let Some(expired) = self.events.pop_front() {
+                if expired.port > 0 {
+                    let remove = self.ports.get_mut(&expired.port).is_some_and(|count| {
+                        *count -= 1;
+                        *count == 0
+                    });
+                    if remove {
+                        self.ports.remove(&expired.port);
+                    }
+                }
+                if let Some(destination) = expired.destination {
+                    let remove = self.destinations.get_mut(&destination).is_some_and(|count| {
+                        *count -= 1;
+                        *count == 0
+                    });
+                    if remove {
+                        self.destinations.remove(&destination);
+                    }
+                }
+            }
+        }
+
+        let destination = event.destination_ip.clone();
+        let port = event.port;
+        self.events.push_back(NetworkScanSample {
+            at_ms: event.at_ms,
+            port,
+            destination: destination.clone(),
+        });
+        if port > 0 {
+            *self.ports.entry(port).or_default() += 1;
+        }
+        if let Some(destination) = destination {
+            *self.destinations.entry(destination).or_default() += 1;
+        }
+
+        let should_update = (self.ports.len() >= 10 || self.destinations.len() >= 5)
+            && (self.last_finding_update_ms == 0
+                || event.at_ms.saturating_sub(self.last_finding_update_ms) >= 1_000);
+        if should_update {
+            self.last_finding_update_ms = event.at_ms;
+        }
+        (
+            self.ports.len(),
+            self.destinations.len(),
+            self.events.len(),
+            should_update,
+        )
+    }
 }
 
 #[derive(Serialize)]
@@ -200,6 +276,7 @@ struct Snapshot {
     archive_first_sequence: Option<u64>,
     archive_errors: u64,
     analysis_window_events: usize,
+    network_events_omitted: usize,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -534,6 +611,12 @@ struct NetworkObservation {
     sensor_sequence: u64,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NetworkObservationBatch {
+    events: Vec<NetworkObservation>,
+}
+
 fn require_token(headers: &HeaderMap) -> Result<(), StatusCode> {
     let token = std::env::var("LAB_INGEST_TOKEN").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if token.len() < 32
@@ -637,29 +720,52 @@ async fn ingest_network_event(
     if let Err(status) = require_token(&headers) {
         return status;
     }
+    let Ok(event) = network_observation_to_event(input) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    let mut lab = state.lock().expect("lab state mutex poisoned");
+    lab.record(event);
+    StatusCode::NO_CONTENT
+}
+
+async fn ingest_network_events(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(input): Json<NetworkObservationBatch>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    require_token(&headers)
+        .map_err(|status| (status, "Network sensor authentication failed".to_owned()))?;
+    if input.events.is_empty() || input.events.len() > MAX_NETWORK_EVENT_BATCH {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("network event batches must contain 1–{MAX_NETWORK_EVENT_BATCH} events"),
+        ));
+    }
+    let events = input
+        .events
+        .into_iter()
+        .map(network_observation_to_event)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|status| (status, "Network event batch failed validation".to_owned()))?;
+    state
+        .lock()
+        .expect("lab state mutex poisoned")
+        .record_network_batch(events)
+        .map_err(storage_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn network_observation_to_event(input: NetworkObservation) -> Result<Event, StatusCode> {
     let valid_protocol = matches!(input.protocol.as_str(), "TCP" | "UDP" | "ICMP" | "DNS");
     let valid_direction = matches!(input.direction.as_str(), "inbound" | "outbound" | "unknown");
     let dns_type_valid = input.dns_type.as_deref().is_none_or(|kind| {
-        matches!(
-            kind,
-            "A" | "AAAA"
-                | "TXT"
-                | "NULL"
-                | "MX"
-                | "CNAME"
-                | "SRV"
-                | "NS"
-                | "PTR"
-                | "SOA"
-                | "HTTPS"
-                | "ANY"
-        )
+        matches!(kind, "A" | "AAAA" | "TXT" | "NULL" | "MX" | "CNAME" | "SRV" | "NS" | "PTR" | "SOA" | "HTTPS" | "ANY")
     });
     let firewall_outcome = match input.firewall_action.as_deref() {
         Some("ALLOW") => Some(("Allowed", "Allowed by Windows Firewall")),
         Some("DROP") => Some(("Blocked", "Dropped by Windows Firewall")),
         None => None,
-        _ => return StatusCode::BAD_REQUEST,
+        _ => return Err(StatusCode::BAD_REQUEST),
     };
     if input.source_ip.parse::<IpAddr>().is_err()
         || input.destination_ip.parse::<IpAddr>().is_err()
@@ -671,18 +777,14 @@ async fn ingest_network_event(
         || input.source_port.is_some_and(|port| port == 0)
         || input.destination_port.is_some_and(|port| port == 0)
         || (matches!(input.protocol.as_str(), "TCP" | "UDP") && input.destination_port.is_none())
-        || input
-            .bytes_sent
-            .is_some_and(|bytes| bytes > 1_000_000_000_000)
-        || input
-            .bytes_received
-            .is_some_and(|bytes| bytes > 1_000_000_000_000)
+        || input.bytes_sent.is_some_and(|bytes| bytes > 1_000_000_000_000)
+        || input.bytes_received.is_some_and(|bytes| bytes > 1_000_000_000_000)
         || input.packet_count.is_some_and(|count| count > 1_000_000)
         || !valid_field(&input.source_sensor, 80)
         || !valid_hex(&input.sensor_session_id, 24)
         || input.sensor_sequence == 0
     {
-        return StatusCode::BAD_REQUEST;
+        return Err(StatusCode::BAD_REQUEST);
     }
 
     let received_at_ms = now_ms();
@@ -723,17 +825,14 @@ async fn ingest_network_event(
             input.direction,
             flow_label,
             input.source_ip,
-            input
-                .source_port
-                .map_or_else(String::new, |port| format!(":{port}")),
+            input.source_port.map_or_else(String::new, |port| format!(":{port}")),
             input.destination_ip,
             destination_port,
-            firewall_outcome
-                .map_or_else(String::new, |(outcome, _)| format!(" · firewall {outcome}")),
+            firewall_outcome.map_or_else(String::new, |(outcome, _)| format!(" · firewall {outcome}")),
             packet_summary
         )
     };
-    let event = Event {
+    Ok(Event {
         at_ms,
         source: input.source_ip,
         kind: if is_dns { "dns" } else { "network" }.to_owned(),
@@ -742,17 +841,8 @@ async fn ingest_network_event(
         action: Some(if is_dns { "dns_query" } else { "network_flow" }.to_owned()),
         outcome: firewall_outcome.map(|(outcome, _)| outcome.to_owned()),
         reason: firewall_outcome.map(|(_, reason)| reason.to_owned()),
-        target: Some(
-            dns_query
-                .as_deref()
-                .unwrap_or(&input.destination_ip)
-                .to_owned(),
-        ),
-        source_sensor: Some(
-            input
-                .source_sensor
-                .unwrap_or_else(|| "network sensor".to_owned()),
-        ),
+        target: Some(dns_query.as_deref().unwrap_or(&input.destination_ip).to_owned()),
+        source_sensor: Some(input.source_sensor.unwrap_or_else(|| "network sensor".to_owned())),
         sensor_session_id: Some(input.sensor_session_id),
         sensor_sequence: Some(input.sensor_sequence),
         destination_ip: Some(input.destination_ip),
@@ -765,10 +855,7 @@ async fn ingest_network_event(
         bytes_received: input.bytes_received,
         packet_count: input.packet_count,
         ..Event::default()
-    };
-    let mut lab = state.lock().expect("lab state mutex poisoned");
-    lab.record(event);
-    StatusCode::NO_CONTENT
+    })
 }
 
 async fn ingest_icmp(
@@ -1430,6 +1517,7 @@ impl LabState {
         state.session_events = count;
         state.started_ms = created;
         state.events.clear();
+        state.live_signal_events.clear();
         {
             let mut statement = archive
                 .prepare("SELECT json FROM events WHERE json_extract(json, '$.monitorSessionId') = ?1 ORDER BY sequence DESC LIMIT ?2")
@@ -1488,6 +1576,8 @@ impl LabState {
             state.findings.clear();
         }
         state.apply_rule_settings_to_findings();
+        state.rebuild_live_signal_events();
+        state.rebuild_network_scan_windows();
         Ok(state)
     }
 
@@ -1503,6 +1593,78 @@ impl LabState {
             .recv_timeout(Duration::from_secs(10))
             .map_err(|_| io::Error::other("archive writer flush timed out"))?
             .map_err(io::Error::other)
+    }
+
+    fn record_network_batch(&mut self, events: Vec<Event>) -> io::Result<()> {
+        let mut prepared = Vec::with_capacity(events.len());
+        let mut seen_in_batch = HashSet::new();
+        for mut event in events {
+            let Some(sensor_session_id) = event.sensor_session_id.as_deref() else {
+                continue;
+            };
+            let Some(sensor_sequence) = event.sensor_sequence else {
+                continue;
+            };
+            let key = (sensor_session_id.to_owned(), sensor_sequence);
+            if self.sensor_events.contains(&key) || !seen_in_batch.insert(key) {
+                continue;
+            }
+            event.sequence = self.total_events + prepared.len() as u64 + 1;
+            event.monitor_session_id = self.session_id.clone();
+            event.received_at_ms = now_ms();
+            prepared.push(event);
+        }
+        if prepared.is_empty() {
+            return Ok(());
+        }
+
+        if let Some(archive) = self.archive.as_mut() {
+            let writes = prepared
+                .iter()
+                .cloned()
+                .map(ArchiveWrite::Event)
+                .collect::<Vec<_>>();
+            write_archive_batch(archive, &writes)?;
+        }
+
+        let accepted = prepared.len() as u64;
+        self.total_events += accepted;
+        self.session_events += accepted;
+        for event in prepared {
+            if let (Some(session), Some(sequence)) =
+                (event.sensor_session_id.clone(), event.sensor_sequence)
+            {
+                self.sensor_events.insert((session, sequence));
+            }
+            self.apply_recorded_event(event);
+        }
+        Ok(())
+    }
+
+    fn rebuild_network_scan_windows(&mut self) {
+        self.network_scan_windows.clear();
+        let mut events = self
+            .events
+            .iter()
+            .filter(|event| event.kind == "network")
+            .collect::<Vec<_>>();
+        events.sort_by_key(|event| event.sequence);
+        for event in events {
+            self.network_scan_windows
+                .entry(event.source.clone())
+                .or_default()
+                .observe(event);
+        }
+    }
+
+    fn rebuild_live_signal_events(&mut self) {
+        self.live_signal_events = self
+            .events
+            .iter()
+            .filter(|event| event.kind != "network")
+            .take(MAX_EVENTS)
+            .cloned()
+            .collect();
     }
 
     fn record(&mut self, mut event: Event) {
@@ -1533,8 +1695,16 @@ impl LabState {
             self.archive_errors += 1;
             eprintln!("Could not queue event {} for archiving", event.sequence);
         }
+        self.apply_recorded_event(event);
+    }
+
+    fn apply_recorded_event(&mut self, event: Event) {
         self.events.push_front(event.clone());
         self.events.truncate(MAX_ANALYSIS_EVENTS);
+        if event.kind != "network" {
+            self.live_signal_events.push_front(event.clone());
+            self.live_signal_events.truncate(MAX_EVENTS);
+        }
 
         if event.kind == "connection" {
             let recent: Vec<_> = self
@@ -1873,41 +2043,25 @@ impl LabState {
     }
 
     fn detect_network_scan(&mut self, event: &Event) {
-        let recent: Vec<_> = self
-            .events
-            .iter()
-            .filter(|item| {
-                item.kind == "network"
-                    && item.source == event.source
-                    && event.at_ms.saturating_sub(item.at_ms) <= 30_000
-            })
-            .collect();
-        let ports: HashSet<_> = recent
-            .iter()
-            .map(|item| item.port)
-            .filter(|port| *port > 0)
-            .collect();
-        let destinations: HashSet<_> = recent
-            .iter()
-            .filter_map(|item| item.destination_ip.clone())
-            .collect();
-        let event_count = recent.len();
-        let port_count = ports.len();
-        let destination_count = destinations.len();
-        drop(recent);
-        if port_count >= 10 || destination_count >= 5 {
-            self.upsert(
-                format!("network-scan:{}", event.source),
-                "Possible network service discovery",
-                "Medium",
-                event,
-                format!(
-                    "{} distinct destination ports across {} destination hosts from this source in 30 seconds",
-                    port_count, destination_count
-                ),
-                event_count,
-            );
+        let (port_count, destination_count, event_count, should_update) = self
+            .network_scan_windows
+            .entry(event.source.clone())
+            .or_default()
+            .observe(event);
+        if !should_update {
+            return;
         }
+        self.upsert(
+            format!("network-scan:{}", event.source),
+            "Possible network service discovery",
+            "Medium",
+            event,
+            format!(
+                "{} distinct destination ports across {} destination hosts from this source in 30 seconds",
+                port_count, destination_count
+            ),
+            event_count,
+        );
     }
 
     fn detect_dns_service_volume(&mut self, event: &Event) {
@@ -2762,12 +2916,42 @@ impl LabState {
             .collect()
     }
 
+    fn live_event_window(&self) -> (Vec<Event>, usize) {
+        let network_count = self
+            .events
+            .iter()
+            .filter(|event| event.kind == "network")
+            .count();
+        let other_count = self.live_signal_events.len();
+        let mut network_limit = network_count.min(MAX_LIVE_NETWORK_EVENTS);
+        let mut other_limit = other_count.min(MAX_EVENTS - MAX_LIVE_NETWORK_EVENTS);
+
+        let mut remaining = MAX_EVENTS - network_limit - other_limit;
+        let additional_other = (other_count - other_limit).min(remaining);
+        other_limit += additional_other;
+        remaining -= additional_other;
+        network_limit += (network_count - network_limit).min(remaining);
+
+        let network_events = self
+            .events
+            .iter()
+            .filter(|event| event.kind == "network")
+            .take(network_limit)
+            .cloned();
+        let other_events = self.live_signal_events.iter().take(other_limit).cloned();
+        let mut events = network_events.chain(other_events).collect::<Vec<_>>();
+        events.sort_unstable_by_key(|event| std::cmp::Reverse(event.sequence));
+
+        (events, network_count - network_limit)
+    }
+
     fn snapshot(&self) -> Snapshot {
         if let Err(error) = self.flush_archive() {
             eprintln!("Could not refresh archived monitor totals: {error}");
         }
-        let oldest = self.events.iter().take(MAX_EVENTS).last();
-        let newest = self.events.front();
+        let (events, network_events_omitted) = self.live_event_window();
+        let first_sequence = events.last().map(|event| event.sequence);
+        let last_sequence = events.first().map(|event| event.sequence);
         let archived_events = self
             .archive
             .as_ref()
@@ -2796,14 +2980,14 @@ impl LabState {
             })
             .flatten();
         Snapshot {
-            events: self.events.iter().take(MAX_EVENTS).cloned().collect(),
+            events,
             findings: self.findings.iter().cloned().collect(),
             total_events: self.session_events,
             session_id: self.session_id.clone(),
             started_ms: self.started_ms,
             server_time_ms: now_ms(),
-            first_sequence: oldest.map(|event| event.sequence),
-            last_sequence: newest.map(|event| event.sequence),
+            first_sequence,
+            last_sequence,
             events_outside_retention: self
                 .session_events
                 .saturating_sub(self.events.len().min(MAX_EVENTS) as u64),
@@ -2820,6 +3004,7 @@ impl LabState {
             archive_first_sequence,
             archive_errors: self.archive_errors + self.writer_errors.load(Ordering::Relaxed),
             analysis_window_events: self.events.len(),
+            network_events_omitted,
         }
     }
 
@@ -3466,7 +3651,9 @@ impl LabState {
         self.session_events = 0;
         self.started_ms = now;
         self.events.clear();
+        self.live_signal_events.clear();
         self.findings.clear();
+        self.network_scan_windows.clear();
         self.capture_sessions()?
             .into_iter()
             .find(|item| item.status == "active")
@@ -3509,18 +3696,20 @@ impl LabState {
         self.session_id = summary.id.clone();
         self.session_events = summary.event_count;
         self.started_ms = summary.created_at_ms;
-        let archive = self.archive.as_ref().expect("archive");
-        let mut statement = archive.prepare("SELECT json FROM (SELECT sequence,json FROM events WHERE json_extract(json,'$.monitorSessionId')=?1 ORDER BY sequence DESC LIMIT ?2) ORDER BY sequence ASC").map_err(io::Error::other)?;
-        self.events = statement
-            .query_map(params![id, MAX_ANALYSIS_EVENTS], |row| {
-                row.get::<_, String>(0)
-            })
-            .map_err(io::Error::other)?
-            .map(|row| {
-                row.map_err(io::Error::other)
-                    .and_then(|json| serde_json::from_str(&json).map_err(io::Error::other))
-            })
-            .collect::<io::Result<VecDeque<Event>>>()?;
+        self.events = {
+            let archive = self.archive.as_ref().expect("archive");
+            let mut statement = archive.prepare("SELECT json FROM (SELECT sequence,json FROM events WHERE json_extract(json,'$.monitorSessionId')=?1 ORDER BY sequence DESC LIMIT ?2) ORDER BY sequence ASC").map_err(io::Error::other)?;
+            statement
+                .query_map(params![id, MAX_ANALYSIS_EVENTS], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(io::Error::other)?
+                .map(|row| {
+                    row.map_err(io::Error::other)
+                        .and_then(|json| serde_json::from_str(&json).map_err(io::Error::other))
+                })
+                .collect::<io::Result<VecDeque<Event>>>()?
+        };
         self.findings = match (summary.first_sequence, summary.last_sequence) {
             (Some(first), Some(last)) => self
                 .findings_in_range(first, last, id)?
@@ -3529,6 +3718,8 @@ impl LabState {
                 .collect(),
             _ => VecDeque::new(),
         };
+        self.rebuild_live_signal_events();
+        self.rebuild_network_scan_windows();
         Ok(summary)
     }
 
@@ -4441,6 +4632,10 @@ async fn main() -> std::io::Result<()> {
         .route("/api/lab-event", post(ingest))
         .route("/api/host-event", post(ingest_host_event))
         .route("/api/network-event", post(ingest_network_event))
+        .route(
+            "/api/network-events",
+            post(ingest_network_events).layer(DefaultBodyLimit::max(512 * 1024)),
+        )
         .route("/api/lab-connection", post(ingest_connection))
         .route("/api/lab-icmp", post(ingest_icmp))
         .route_service("/", ServeFile::new(format!("{dist}/index.html")))
@@ -4454,6 +4649,10 @@ async fn main() -> std::io::Result<()> {
     let monitor_listener = TcpListener::bind("0.0.0.0:3000").await?;
     let network_sensor = Router::new()
         .route("/api/network-event", post(ingest_network_event))
+        .route(
+            "/api/network-events",
+            post(ingest_network_events).layer(DefaultBodyLimit::max(512 * 1024)),
+        )
         .with_state(state);
     let network_sensor_listener = TcpListener::bind("0.0.0.0:3001").await?;
     tokio::spawn(async move {
