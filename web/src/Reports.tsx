@@ -15,6 +15,7 @@ const severityWeight = (value: string) => value.toLowerCase() === 'high' ? 0 : v
 const eventTypeLabel = (value: string) => ({ network: 'Network', dns: 'DNS', http: 'HTTP', connection: 'TCP', host: 'Host', icmp: 'ICMP' }[value.toLowerCase()] || triage(value))
 const attackTactics: Record<string, string[]> = {
   'T1018': ['Discovery'], 'T1046': ['Discovery'], 'T1048': ['Exfiltration'], 'T1053.005': ['Execution', 'Persistence', 'Privilege Escalation'],
+  'T1135': ['Discovery'],
   'T1059.001': ['Execution'], 'T1071.004': ['Command and Control'], 'T1078': ['Initial Access', 'Persistence', 'Privilege Escalation', 'Stealth'],
   'T1110.001': ['Credential Access'], 'T1110.004': ['Credential Access'], 'T1136.001': ['Persistence'], 'T1190': ['Initial Access'],
   'T1499.003': ['Impact'], 'T1550.004': ['Lateral Movement'], 'T1595': ['Reconnaissance'], 'T1595.003': ['Reconnaissance'],

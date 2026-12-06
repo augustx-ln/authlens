@@ -1,6 +1,7 @@
 FROM rust:1-alpine AS build
 RUN apk add --no-cache build-base
-ENV CARGO_BUILD_JOBS=2 CARGO_PROFILE_RELEASE_LTO=false
+ARG CARGO_BUILD_JOBS=2
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} CARGO_PROFILE_RELEASE_LTO=false
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates

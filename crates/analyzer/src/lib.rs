@@ -266,39 +266,19 @@ fn parse_linux_line(line: &str, year: i32, source_file: &str) -> Option<AuthEven
 }
 
 fn parse_ssh_line(line: &str, year: i32, source_file: &str) -> Option<AuthEvent> {
-    let (outcome, action, rest) = if let Some(rest) = line.split_once("Failed password for ") {
-        ("failed", "Failed sign-in", rest.1)
-    } else if let Some(rest) = line.split_once("Accepted password for ") {
-        ("success", "Successful password sign-in", rest.1)
-    } else if let Some(rest) = line.split_once("Accepted publickey for ") {
-        ("success", "Successful public-key sign-in", rest.1)
-    } else {
-        return None;
-    };
-    let (identity, address_part) = rest.split_once(" from ")?;
-    let username = identity
-        .strip_prefix("invalid user ")
-        .unwrap_or(identity)
-        .trim();
-    let source_ip = address_part
-        .split_whitespace()
-        .next()?
-        .trim_matches(['[', ']']);
-    if username.is_empty() || source_ip.is_empty() || source_ip == "-" {
-        return None;
-    }
+    let auth = authlens_endpoint::parse_ssh_auth(line)?;
     let (timestamp, epoch) = parse_syslog_time(line, year)
         .map(|(stamp, value)| (stamp, Some(value)))
         .unwrap_or_else(|| ("Unknown time".to_string(), None));
 
     Some(AuthEvent {
         timestamp,
-        source_ip: source_ip.to_string(),
-        username: username.to_string(),
+        source_ip: auth.client.to_string(),
+        username: auth.account.to_string(),
         actor: None,
-        outcome: outcome.to_string(),
+        outcome: auth.outcome.outcome().to_owned(),
         category: "authentication".to_string(),
-        action: action.to_string(),
+        action: auth.outcome.label().to_owned(),
         platform: "Linux".to_string(),
         source_file: source_file.to_string(),
         event_id: None,
@@ -529,6 +509,10 @@ fn parse_evtx_record(xml: &str, source_file: &str) -> Result<Option<AuthEvent>, 
         .unwrap_or("Unknown time");
     let epoch = parse_iso_time(timestamp);
     let source_ip = get(&["IpAddress", "SourceAddress"]).unwrap_or("Unknown");
+    let ssh_action = get(&["Action"]).unwrap_or_default();
+    let linux_ssh = authlens_live
+        && event_id == 1003
+        && matches!(ssh_action, "ssh_login_failed" | "ssh_login_succeeded");
     let (category, action, target, actor, outcome) = match event_id {
         1000 if authlens_live => (
             "network_activity",
@@ -563,6 +547,17 @@ fn parse_evtx_record(xml: &str, source_file: &str) -> Result<Option<AuthEvent>, 
             get(&["Target"]),
             None,
             "activity",
+        ),
+        1003 if linux_ssh => (
+            "host_activity",
+            "SSH sign-in observed",
+            get(&["Actor"]),
+            get(&["Actor"]),
+            if ssh_action == "ssh_login_failed" {
+                "failed"
+            } else {
+                "success"
+            },
         ),
         1003 if authlens_live => (
             "host_activity",
@@ -703,6 +698,12 @@ fn parse_evtx_record(xml: &str, source_file: &str) -> Result<Option<AuthEvent>, 
             get(&["Detail"]).unwrap_or("Unknown"),
             get(&["Reason"]).unwrap_or("unknown result")
         ),
+        1003 if linux_ssh => format!(
+            "{} on {} ({})",
+            get(&["Detail"]).unwrap_or("SSH sign-in"),
+            get(&["Target"]).unwrap_or("unknown endpoint"),
+            get(&["Reason"]).unwrap_or("legacy syslog"),
+        ),
         1003 if authlens_live => format!(
             "Windows host signal: {} ({}; channel {}; Event {}, record {})",
             get(&["Action"]).unwrap_or("Unknown"),
@@ -800,7 +801,7 @@ fn parse_evtx_record(xml: &str, source_file: &str) -> Result<Option<AuthEvent>, 
         outcome: outcome.to_string(),
         category: category.to_string(),
         action,
-        platform: "Windows".to_string(),
+        platform: if linux_ssh { "Linux" } else { "Windows" }.to_string(),
         source_file: source_file.to_string(),
         event_id: Some(event_id),
         lab,

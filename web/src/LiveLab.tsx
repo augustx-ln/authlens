@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useRef, useState } from 'react'
-import { activityBuckets, activityLabel } from './liveActivity.ts'
+import { activityBuckets, activityLabel, activityType, isRawNetworkFlow } from './liveActivity.ts'
 import ArchiveSearch from './ArchiveSearch.tsx'
 import DetectionCoverage from './DetectionCoverage.tsx'
 import EndpointExposure from './EndpointExposure.tsx'
@@ -33,6 +33,7 @@ type LiveEvent = {
   hostEventId?: number
   hostRecordId?: number
   hostChannel?: string
+  endpointId?: string
   amountMinor?: number
   recordCount?: number
   credentialPairRef?: string
@@ -110,6 +111,7 @@ type ExportCapture = { eventCount: number; lastSequence: number | null }
 
 const MAX_EVTX_PART_BYTES = 24 * 1024 * 1024
 const EVTX_PART_EVENTS = 4_000
+const OPENED_FINDINGS_KEY = 'authlens.openedFindings'
 
 type Detail = { type: 'event'; value: LiveEvent } | { type: 'finding'; value: Finding }
 
@@ -149,7 +151,7 @@ function buildStreamEntries(events: StreamEvent[], showRawFlows: boolean): Strea
   const groups = new Map<string, Extract<StreamEntry, { type: 'flow' }>>()
   for (const item of events) {
     const { event } = item
-    if (showRawFlows || event.kind !== 'network') {
+    if (showRawFlows || !isRawNetworkFlow(event)) {
       rows.push({ type: 'event', ...item })
       continue
     }
@@ -208,7 +210,7 @@ function ActivityChart({ events, findings, now, minutes }: { events: LiveEvent[]
 
   return <div className="live-chart-wrap">
     <div className="live-chart-summary"><strong>{total.toLocaleString()}</strong><span>{total === 1 ? 'event' : 'events'} in view · latest 1,500 retained</span></div>
-    <svg className="live-chart" viewBox={'0 0 ' + chartWidth + ' 184'} role="img" aria-label={'Traffic in the last ' + minutes + ' minutes: ' + total + ' retained events. Mint bars show HTTP, blue bars show TCP, violet bars show ICMP, coral bars show Windows host signals, amber bars show network flows, cyan bars show DNS, and yellow markers show findings.'}>
+    <svg className="live-chart" viewBox={'0 0 ' + chartWidth + ' 184'} role="img" aria-label={'Traffic in the last ' + minutes + ' minutes: ' + total + ' retained events. Mint bars show HTTP, blue bars show TCP, violet bars show ICMP, coral bars show Host events, amber bars show network flows, cyan bars show DNS, and yellow markers show findings.'}>
       <line x1="38" x2={chartEnd} y1="36" y2="36" className="live-chart-grid" />
       <line x1="38" x2={chartEnd} y1="88" y2="88" className="live-chart-grid" />
       <line x1="38" x2={chartEnd} y1={baseline} y2={baseline} className="live-chart-axis" />
@@ -223,7 +225,7 @@ function ActivityChart({ events, findings, now, minutes }: { events: LiveEvent[]
         const networkHeight = bucket.network / max * chartHeight
         const dnsHeight = bucket.dns / max * chartHeight
         return <g key={bucket.atMs}>
-          <title>{shortTimeFormat.format(bucket.atMs) + ' · ' + bucket.http + ' HTTP · ' + bucket.tcp + ' TCP · ' + bucket.icmp + ' ICMP · ' + bucket.host + ' Windows host · ' + bucket.network + ' network · ' + bucket.dns + ' DNS · ' + bucket.findings + ' findings'}</title>
+          <title>{shortTimeFormat.format(bucket.atMs) + ' · ' + bucket.http + ' HTTP · ' + bucket.tcp + ' TCP · ' + bucket.icmp + ' ICMP · ' + bucket.host + ' Host events · ' + bucket.network + ' network · ' + bucket.dns + ' DNS · ' + bucket.findings + ' findings'}</title>
           <rect x={x} y={baseline - httpHeight} width="23" height={httpHeight} rx="2" className="live-chart-http" />
           <rect x={x} y={baseline - httpHeight - tcpHeight} width="23" height={tcpHeight} rx="2" className="live-chart-tcp" />
           <rect x={x} y={baseline - httpHeight - tcpHeight - icmpHeight} width="23" height={icmpHeight} rx="2" className="live-chart-icmp" />
@@ -235,7 +237,7 @@ function ActivityChart({ events, findings, now, minutes }: { events: LiveEvent[]
       })}
       {[0, Math.floor((minutes - 1) / 2), minutes - 1].map(index => <text key={index} x={firstX + index * step + 11.5} y="169" textAnchor="middle" className="live-chart-label">{shortTimeFormat.format(buckets[index].atMs)}</text>)}
     </svg>
-    <div className="live-chart-legend"><span><i className="is-http" />HTTP</span><span><i className="is-tcp" />TCP</span><span><i className="is-icmp" />ICMP</span><span><i className="is-network" />Network</span><span><i className="is-dns" />DNS</span><span><i className="is-host" />Windows host</span><span><i className="is-finding" />Finding</span></div>
+    <div className="live-chart-legend"><span><i className="is-http" />HTTP</span><span><i className="is-tcp" />TCP</span><span><i className="is-icmp" />ICMP</span><span><i className="is-network" />Network</span><span><i className="is-dns" />DNS</span><span><i className="is-host" />Host events</span><span><i className="is-finding" />Finding</span></div>
   </div>
 }
 
@@ -252,6 +254,13 @@ export default function LiveLab() {
   const [findingQuery, setFindingQuery] = useState('')
   const [findingSeverity, setFindingSeverity] = useState('all')
   const [findingStatus, setFindingStatus] = useState('all')
+  const [openedFindings, setOpenedFindings] = useState(() => {
+    try {
+      const saved: unknown = JSON.parse(localStorage.getItem(OPENED_FINDINGS_KEY) ?? '[]')
+      if (Array.isArray(saved)) return new Set(saved.filter((key): key is string => typeof key === 'string'))
+    } catch { /* Storage may be unavailable. */ }
+    return new Set<string>()
+  })
   const [focusedFindingId, setFocusedFindingId] = useState<string | null>(null)
   const [focusedEvents, setFocusedEvents] = useState<LiveEvent[] | null>(null)
   const [evidenceStatus, setEvidenceStatus] = useState('')
@@ -279,6 +288,7 @@ export default function LiveLab() {
   frozenRef.current = frozen
 
   const openDetail = (next: Detail) => {
+    if (next.type === 'finding') markFindingOpened(next.value)
     setDetailCopyStatus('')
     setDetail(next)
   }
@@ -296,6 +306,11 @@ export default function LiveLab() {
     document.title = 'AuthLens — Live Monitor'
     return () => { document.title = previousTitle }
   }, [])
+
+  useEffect(() => {
+    try { localStorage.setItem(OPENED_FINDINGS_KEY, JSON.stringify([...openedFindings])) }
+    catch { /* The indicator still works while the page is open. */ }
+  }, [openedFindings])
 
   useEffect(() => {
     let active = true
@@ -416,11 +431,20 @@ export default function LiveLab() {
   }, [detail])
 
   const visible = frozen?.snapshot ?? data
+  const openedFindingKey = (finding: Finding) => visible?.sessionId + ':' + finding.id
+  const isUnopened = (finding: Finding) => (finding.triageStatus || 'new') === 'new' && !openedFindings.has(openedFindingKey(finding))
+
+  function markFindingOpened(finding: Finding) {
+    if (!visible?.sessionId || !isUnopened(finding)) return
+    const key = openedFindingKey(finding)
+    setOpenedFindings(current => current.has(key) ? current : new Set([...current, key].slice(-1000)))
+  }
+
   const targetUrl = data?.targetUrl ?? 'Waiting for target address…'
   const targetDisplay = targetUrl.replace(/^https?:\/\//, '').replace(/\/$/, '')
   const latestEvent = visible?.events[0]
   const sources = new Set(visible?.events.map(event => event.source)).size
-  const httpErrors = visible?.events.filter(event => event.kind === 'http' && (event.status ?? 0) >= 400).length ?? 0
+  const httpErrors = visible?.events.filter(event => activityType(event) === 'HTTP' && (event.status ?? 0) >= 400).length ?? 0
   const highFindings = visible?.findings.filter(finding => finding.severity === 'High').length ?? 0
   const priority = { High: 0, Medium: 1, Info: 2 }
   const triagePriority: Record<string, number> = { new: 0, investigating: 1, acknowledged: 2, resolved: 3, false_positive: 4 }
@@ -446,7 +470,7 @@ export default function LiveLab() {
   const focusedFinding = visible?.findings.find(finding => finding.id === focusedFindingId)
   const eventsInView = focusedFinding ? focusedEvents ?? [] : visible?.events ?? []
   const shown = eventsInView.map((event, index) => ({ event, sequence: event.sequence ?? (visible?.totalEvents ?? 0) - index })).filter(({ event }) => {
-    if (kindFilter !== 'all' && event.kind !== kindFilter) return false
+    if (kindFilter !== 'all' && event.kind !== kindFilter && !(kindFilter === 'http' && activityType(event) === 'HTTP')) return false
     if (resultFilter === 'ok' && (event.status === null || event.status >= 400)) return false
     if (resultFilter === 'error' && (event.status === null || event.status < 400)) return false
     if (resultFilter === 'accepted' && event.kind !== 'connection') return false
@@ -455,8 +479,10 @@ export default function LiveLab() {
     return !normalizedQuery || matchesQuery(event, normalizedQuery)
   }) ?? []
   const streamEntries = buildStreamEntries(shown, showRawFlows)
-  const rawFlowCount = shown.filter(({ event }) => event.kind === 'network').length
+  const rawFlowCount = shown.filter(({ event }) => isRawNetworkFlow(event)).length
   const flowBurstCount = streamEntries.filter(entry => entry.type === 'flow').length
+  const flowsGrouped = !showRawFlows && rawFlowCount > 0
+  const omittedFlows = visible?.networkEventsOmitted ?? 0
   const shownSources = new Set(shown.map(({ event }) => event.source)).size
   const shownAttention = shown.filter(({ event }) => (event.status ?? 0) >= 400 || event.outcome === 'Blocked').length
 
@@ -538,6 +564,7 @@ export default function LiveLab() {
 
   async function showFindingEvents(finding: Finding) {
     if (!visible?.sessionId) return
+    markFindingOpened(finding)
     focusedFindingRef.current = finding.id
     setFocusedFindingId(finding.id)
     setFocusedEvents(null)
@@ -607,7 +634,7 @@ export default function LiveLab() {
       </div>
     </header>
     <main className="live-main">
-      <div ref={workspace} className="live-workspace">
+      <div ref={workspace} className={'live-workspace' + (activeView === 'operations' ? ' is-operations' : '')}>
       <div className="live-heading">
         <div><p className="live-kicker">LIVE MONITOR / {activeView === 'operations' ? 'FINDINGS + EVENTS' : activeView === 'coverage' ? 'DETECTION + COVERAGE' : activeView === 'exposure' ? 'ENDPOINT EXPOSURE' : activeView.toUpperCase()}</p><h1>{activeView === 'overview' ? 'Live security overview' : activeView === 'operations' ? 'Findings and live events' : activeView === 'hunts' ? 'Threat hunt' : activeView === 'exposure' ? 'Endpoint exposure' : activeView === 'coverage' ? 'Detection & coverage' : activeView === 'reports' ? 'Investigation reports' : 'Capture sessions'}</h1><p>{activeView === 'overview' ? 'Triage findings, inspect fresh signals, and check capture health.' : activeView === 'operations' ? 'Work the detection queue while the supporting telemetry stays in view.' : activeView === 'hunts' ? 'Investigate a hypothesis, preserve evidence, and record a conclusion.' : activeView === 'exposure' ? 'Review installed software, dependency vulnerabilities, and endpoint security posture.' : activeView === 'coverage' ? 'Configure detection rules alongside sensor health and observed assets.' : activeView === 'reports' ? 'Summarize a full capture for review, export, or printing.' : 'Manage live and saved captures.'}</p></div>
         <div className="live-heading-actions">
@@ -641,13 +668,21 @@ export default function LiveLab() {
           <div className="live-flow">
             <div className="live-flow-node"><span>OBSERVED SOURCE</span><strong>{latestEvent?.source ?? '—'}</strong></div>
             <div className={'live-flow-route ' + (connected && !frozen ? 'is-listening' : '')}><span className="live-flow-line" />{activityPulse > 0 && !frozen && connected && <span key={activityPulse} className="live-flow-pulse" />}</div>
-            <div className={'live-flow-node is-target ' + (findingPulse > 0 && !frozen && connected ? 'has-finding' : '')} key={findingPulse}><span>{latestEvent?.kind === 'host' ? 'WINDOWS HOST' : latestEvent?.kind === 'dns' ? 'DNS DESTINATION' : 'LAB TARGET'}</span><strong>{latestEvent?.kind === 'host' ? 'EVENT ' + (latestEvent.hostEventId ?? 4104) : latestEvent?.dnsQuery ?? latestEvent?.destinationIp ?? (latestEvent?.kind === 'icmp' ? 'ICMP' : ':' + (latestEvent?.port ?? '8080–8087'))}</strong></div>
+            <div className={'live-flow-node is-target ' + (findingPulse > 0 && !frozen && connected ? 'has-finding' : '')} key={findingPulse}><span>{latestEvent?.kind === 'host' ? 'REPORTING HOST' : latestEvent?.kind === 'dns' ? 'DNS DESTINATION' : 'LAB TARGET'}</span><strong>{latestEvent?.kind === 'host' ? latestEvent.endpointId || ('EVENT ' + (latestEvent.hostEventId ?? 4104)) : latestEvent?.dnsQuery ?? latestEvent?.destinationIp ?? (latestEvent?.kind === 'icmp' ? 'ICMP' : ':' + (latestEvent?.port ?? '8080–8087'))}</strong></div>
           </div>
           {visible && updatedAt ? <><div className="live-chart-desktop"><ActivityChart events={visible.events} findings={visible.findings} now={frozen?.atMs ?? updatedAt} minutes={15} /></div><div className="live-chart-mobile"><ActivityChart events={visible.events} findings={visible.findings} now={frozen?.atMs ?? updatedAt} minutes={8} /></div></> : <div className="live-chart-loading">Connecting to the lab monitor…</div>}
         </section>
         <section className="live-panel live-triage-panel" aria-labelledby="triage-title">
           <div className="live-panel-heading"><div><span className="live-kicker">TRIAGE QUEUE</span><h2 id="triage-title">Priority findings</h2></div><button type="button" className="live-panel-link" onClick={() => navigateToView('operations')}>View all →</button></div>
-          {topFindings.length ? <div className="live-triage-list">{topFindings.map(finding => <button key={finding.id} type="button" onClick={() => openDetail({ type: 'finding', value: finding })}><span className={'live-severity ' + finding.severity.toLowerCase()}>{finding.severity}</span><strong>{finding.title}</strong><small>{finding.source} · {finding.count} {finding.count === 1 ? 'occurrence' : 'occurrences'}</small><span>Latest {formatTime(finding.lastMs)}</span></button>)}</div> : <div className="live-empty">No findings in the active capture.</div>}
+          {topFindings.length ? <div className="live-triage-list">{topFindings.map(finding => {
+            const unopened = isUnopened(finding)
+            return <button className={unopened ? 'is-unopened' : undefined} key={finding.id} type="button" onClick={() => openDetail({ type: 'finding', value: finding })}>
+              <span className={'live-severity ' + finding.severity.toLowerCase()}>{finding.severity}</span>
+              <strong>{finding.title}</strong>
+              <small>{finding.source} · {finding.count} {finding.count === 1 ? 'occurrence' : 'occurrences'}</small>
+              <span>{unopened && <span className="live-finding-new">New</span>}Latest {formatTime(finding.lastMs)}</span>
+            </button>
+          })}</div> : <div className="live-empty">No findings in the active capture.</div>}
         </section>
       </div>
       <div className="live-overview-bottom">
@@ -665,13 +700,15 @@ export default function LiveLab() {
           <div className="live-panel-heading"><div><span className="live-kicker">LIVE TELEMETRY</span><h2 id="stream-title">Event stream</h2></div><div className="live-stream-meta"><span>{focusedFinding ? shown.length.toLocaleString() + ' related · ' + shownSources + ' sources' : shown.length.toLocaleString() + ' events · ' + (showRawFlows ? rawFlowCount.toLocaleString() + ' raw flows' : flowBurstCount.toLocaleString() + ' flow bursts') + ' · ' + (visible?.events.length.toLocaleString() ?? 0) + ' retained · ' + shownAttention + ' attention'}</span>{!frozen && recentBatch && <strong role="status">{'+' + recentBatch.count + ' new'}</strong>}</div></div>
           <div className="live-stream-toolbar">
             <label className="live-search"><Icon name="search" size={17} /><input value={query} onChange={event => setQuery(event.target.value)} placeholder="Search source:, destination:, actor:, action:, protocol:" aria-label="Search events" /></label>
-            <select value={kindFilter} onChange={event => setKindFilter(event.target.value)} aria-label="Filter event type"><option value="all">All types</option><option value="http">HTTP</option><option value="connection">TCP</option><option value="network">Network flows</option><option value="dns">DNS</option><option value="icmp">ICMP</option><option value="host">Windows host</option></select>
+            <select value={kindFilter} onChange={event => setKindFilter(event.target.value)} aria-label="Filter event type"><option value="all">All types</option><option value="http">HTTP</option><option value="connection">TCP</option><option value="network">Network flows</option><option value="dns">DNS</option><option value="icmp">ICMP</option><option value="host">Host events</option></select>
             <select value={resultFilter} onChange={event => setResultFilter(event.target.value)} aria-label="Filter result"><option value="all">All results</option><option value="ok">HTTP below 400</option><option value="error">HTTP 4xx / 5xx</option><option value="accepted">TCP accepted</option><option value="icmp-blocked">ICMP blocked</option><option value="icmp-allowed">ICMP allowed</option></select>
             <button className={'live-flow-mode ' + (showRawFlows ? 'is-active' : '')} type="button" aria-pressed={showRawFlows} onClick={() => { setShowRawFlows(value => !value); setExpandedFlowGroup(null) }}>{showRawFlows ? 'Group flows' : 'Raw flows (' + rawFlowCount.toLocaleString() + ')'}</button>
             <button className={'live-freeze ' + (frozen ? 'is-frozen' : '')} type="button" onClick={() => { if (frozen && activeViewRef.current === 'operations') setNewEventCount(0); setFrozen(frozen ? null : data ? { snapshot: data, atMs: Date.now() } : null) }} disabled={!data}><Icon name={frozen ? 'play' : 'pause'} size={16} />{frozen ? 'Resume live' + (unseen ? ' · ' + unseen + ' new' : '') : 'Freeze view'}</button>
           </div>
-          {!showRawFlows && rawFlowCount > 0 && <div className="live-flow-group-note">Network flows are grouped into five-second bursts for readability. Expand a burst to inspect its retained raw flows.</div>}
-          {(visible?.networkEventsOmitted ?? 0) > 0 && <div className="live-flow-sample-note" role="status">{visible?.networkEventsOmitted?.toLocaleString()} recent network-flow records are outside this live window. The complete capture remains available in Archive search.</div>}
+          {(flowsGrouped || omittedFlows > 0) && <div className="live-flow-notices">
+            {flowsGrouped && <span>Expand a five-second flow burst to see its records.</span>}
+            {omittedFlows > 0 && <span className="live-flow-sample-note" role="status">{omittedFlows.toLocaleString()} additional flow records are available in Threat hunt.</span>}
+          </div>}
           {focusedFinding && <div className="live-evidence-filter" role="status"><span><strong>{focusedFinding.title}</strong> · {evidenceStatus}{newEventCount > 0 ? ' · ' + newEventCount.toLocaleString() + ' new live events' : ''}</span><button type="button" onClick={clearFindingEvents}>Show live stream</button></div>}
           <div className="live-table-scroll" role="region" aria-label="Latest live events" tabIndex={0}>
             <table>
@@ -708,7 +745,7 @@ export default function LiveLab() {
                   aria-label={'Open full details for ' + activityLabel(event) + ' from ' + event.source}
                 >
                   <td>{formatTime(event.atMs)}</td>
-                  <td><span className={'live-event-kind is-' + event.kind}>{event.kind === 'connection' ? 'TCP' : event.kind === 'network' ? 'FLOW' : event.kind.toUpperCase()}</span></td>
+                  <td><span className={'live-event-kind is-' + event.kind}>{activityType(event)}</span></td>
                   <td>
                     <strong className="live-activity-name">{activityLabel(event)}</strong>
                     {event.action && <small className="live-activity-request">{event.detail}</small>}
@@ -724,17 +761,29 @@ export default function LiveLab() {
           </div>
         </section>
         <aside className="live-panel live-findings-queue" aria-labelledby="findings-title">
-          <div className="live-workbench-heading"><div><span className="live-kicker">TRIAGE QUEUE · {openFindings} OPEN</span><h2 id="findings-title">Detection findings</h2></div><span>{filteredFindings.length} / {visible?.findings.length ?? 0}</span></div>
+          <div className="live-panel-heading"><div><span className="live-kicker">TRIAGE QUEUE · {openFindings} OPEN</span><h2 id="findings-title">Detection findings</h2></div><span>{filteredFindings.length} / {visible?.findings.length ?? 0}</span></div>
           <div className="live-findings-toolbar">
             <label className="live-search"><Icon name="search" size={17} /><input value={findingQuery} onChange={event => setFindingQuery(event.target.value)} placeholder="Search findings" aria-label="Search findings" /></label>
             <select value={findingSeverity} onChange={event => setFindingSeverity(event.target.value)} aria-label="Filter finding severity"><option value="all">All severities</option><option value="high">High</option><option value="medium">Medium</option><option value="info">Info</option></select>
             <select value={findingStatus} onChange={event => setFindingStatus(event.target.value)} aria-label="Filter triage status"><option value="all">All statuses</option><option value="new">New</option><option value="acknowledged">Acknowledged</option><option value="investigating">Investigating</option><option value="resolved">Resolved</option><option value="false_positive">False positive</option></select>
           </div>
-          <p className="live-queue-hint">Select a finding to load its evidence beside the live stream. Use Review to update triage.</p>
-          {filteredFindings.length ? <div className="live-findings" role="list">{filteredFindings.map(finding => <article className={'live-finding-entry ' + (focusedFindingId === finding.id ? 'is-selected ' : '') + (!frozen && recentFindings[finding.id] ? 'is-recent' : '')} key={finding.id + ':' + finding.lastMs + ':' + finding.count} role="listitem">
-            <button className="live-finding" type="button" aria-pressed={focusedFindingId === finding.id} onClick={() => void showFindingEvents(finding)}><span className="live-finding-top"><span className={'live-severity ' + finding.severity.toLowerCase()}>{finding.severity}</span><span className="live-finding-state">{triageLabel(finding.triageStatus)}</span>{!frozen && recentFindings[finding.id] && <span className="live-finding-new">{recentFindings[finding.id]}</span>}</span><strong>{finding.title}</strong><small>{finding.source + ' · ' + finding.count + (finding.count === 1 ? ' occurrence' : ' occurrences')}</small><span className="live-finding-time">Latest {formatTime(finding.lastMs)}</span></button>
-            <button className="live-finding-triage" type="button" onClick={() => openDetail({ type: 'finding', value: finding })} aria-label={'Review triage for ' + finding.title}>Review</button>
-          </article>)}</div> : <div className="live-empty">{visible?.findings.length ? 'No findings match these filters.' : 'No findings yet. Detection results will appear here when lab traffic matches a rule.'}</div>}
+          <p className="live-queue-hint">Select a finding for evidence. Use Review to update triage.</p>
+          {filteredFindings.length ? <div className="live-findings" role="list">{filteredFindings.map(finding => {
+            const unopened = isUnopened(finding)
+            return <article className={'live-finding-entry' + (focusedFindingId === finding.id ? ' is-selected' : '') + (unopened ? ' is-unopened' : '') + (unopened && !frozen && recentFindings[finding.id] ? ' is-recent' : '')} key={finding.id + ':' + finding.lastMs + ':' + finding.count} role="listitem">
+              <button className="live-finding" type="button" aria-pressed={focusedFindingId === finding.id} onClick={() => void showFindingEvents(finding)}>
+                <span className="live-finding-top">
+                  <span className={'live-severity ' + finding.severity.toLowerCase()}>{finding.severity}</span>
+                  {unopened && <span className="live-finding-new">New</span>}
+                  {finding.triageStatus && finding.triageStatus !== 'new' && <span className="live-finding-state">{triageLabel(finding.triageStatus)}</span>}
+                </span>
+                <strong>{finding.title}</strong>
+                <small>{finding.source + ' · ' + finding.count + (finding.count === 1 ? ' occurrence' : ' occurrences')}</small>
+                <span className="live-finding-time">Latest {formatTime(finding.lastMs)}</span>
+              </button>
+              <button className="live-finding-triage" type="button" onClick={() => openDetail({ type: 'finding', value: finding })} aria-label={'Review triage for ' + finding.title}>Review</button>
+            </article>
+          })}</div> : <div className="live-empty">{visible?.findings.length ? 'No findings match these filters.' : 'No findings yet. Detection results will appear here when lab traffic matches a rule.'}</div>}
         </aside>
       </section>}
       {activeView === 'hunts' && <ArchiveSearch />}
@@ -770,7 +819,7 @@ export default function LiveLab() {
           {detail.value.bytesReceived !== undefined && <><dt>Bytes received</dt><dd>{detail.value.bytesReceived.toLocaleString()}</dd></>}
           <dt>Outcome</dt><dd>{detail.value.outcome || '—'}</dd>
           <dt>Reason</dt><dd>{detail.value.reason || '—'}</dd>
-          <dt>Protocol</dt><dd>{detail.value.protocol || (detail.value.kind === 'http' ? 'HTTP' : detail.value.kind === 'icmp' ? 'ICMP' : detail.value.kind === 'host' ? 'Windows host' : detail.value.kind === 'dns' ? 'DNS' : 'TCP')}</dd>
+          <dt>Protocol</dt><dd>{detail.value.protocol || (detail.value.kind === 'http' ? 'HTTP' : detail.value.kind === 'icmp' ? 'ICMP' : detail.value.kind === 'host' ? 'Host events' : detail.value.kind === 'dns' ? 'DNS' : 'TCP')}</dd>
           <dt>Request / connection</dt><dd>{detail.value.detail}</dd>
           <dt>Destination port</dt><dd>{detail.value.kind === 'host' || detail.value.kind === 'icmp' ? '—' : detail.value.port || '—'}</dd>
           <dt>HTTP status</dt><dd>{detail.value.status ?? '—'}</dd>

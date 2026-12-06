@@ -1,3 +1,4 @@
+use authlens_endpoint::{EndpointAuth, valid_identifier, valid_token};
 use axum::{
     Json, Router,
     extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State},
@@ -72,6 +73,8 @@ struct Event {
     host_record_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     host_channel: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    endpoint_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     amount_minor: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -351,6 +354,8 @@ struct EventPageQuery {
     limit: Option<usize>,
     source: Option<String>,
     destination: Option<String>,
+    endpoint_id: Option<String>,
+    flow_address: Option<IpAddr>,
     kind: Option<String>,
     session_id: Option<String>,
     query: Option<String>,
@@ -451,9 +456,18 @@ struct ObservedAsset {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct ObservedEndpoint {
+    id: String,
+    address: String,
+    last_seen_ms: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct OperationalHealth {
     sensors: Vec<SensorHealth>,
     assets: Vec<ObservedAsset>,
+    endpoints: Vec<ObservedEndpoint>,
     archive_errors: u64,
     active_session_id: String,
     sensor_heartbeats: Vec<SensorHeartbeat>,
@@ -643,6 +657,12 @@ struct NetworkObservation {
     direction: String,
     dns_query: Option<String>,
     dns_type: Option<String>,
+    dns_request: bool,
+    dns_reply: bool,
+    service_action: Option<ServiceAction>,
+    service_status: Option<u16>,
+    http_method: Option<String>,
+    http_path: Option<String>,
     firewall_action: Option<String>,
     bytes_sent: Option<u64>,
     bytes_received: Option<u64>,
@@ -651,6 +671,84 @@ struct NetworkObservation {
     source_sensor: Option<String>,
     sensor_session_id: String,
     sensor_sequence: u64,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ServiceAction {
+    HttpRequestObserved,
+    HttpResponseObserved,
+    SmtpVrfyObserved,
+    SmtpExpnObserved,
+    SmtpReplyObserved,
+    IrcWelcomeObserved,
+    VncGreetingObserved,
+    MysqlGreetingObserved,
+    SmbNegotiateObserved,
+    RpcProgramLookupObserved,
+    RpcProgramListObserved,
+    NfsExportListObserved,
+}
+
+impl ServiceAction {
+    fn action(self) -> &'static str {
+        match self {
+            Self::HttpRequestObserved => "http_request_observed",
+            Self::HttpResponseObserved => "http_response_observed",
+            Self::SmtpVrfyObserved => "smtp_vrfy_observed",
+            Self::SmtpExpnObserved => "smtp_expn_observed",
+            Self::SmtpReplyObserved => "smtp_reply_observed",
+            Self::IrcWelcomeObserved => "irc_welcome_observed",
+            Self::VncGreetingObserved => "vnc_greeting_observed",
+            Self::MysqlGreetingObserved => "mysql_greeting_observed",
+            Self::SmbNegotiateObserved => "smb_negotiate_observed",
+            Self::RpcProgramLookupObserved => "rpc_program_lookup_observed",
+            Self::RpcProgramListObserved => "rpc_program_list_observed",
+            Self::NfsExportListObserved => "nfs_export_list_observed",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::HttpRequestObserved => "HTTP request",
+            Self::HttpResponseObserved => "HTTP response",
+            Self::SmtpVrfyObserved => "SMTP VRFY request",
+            Self::SmtpExpnObserved => "SMTP EXPN request",
+            Self::SmtpReplyObserved => "SMTP reply",
+            Self::IrcWelcomeObserved => "IRC welcome",
+            Self::VncGreetingObserved => "VNC server greeting",
+            Self::MysqlGreetingObserved => "MySQL server greeting",
+            Self::SmbNegotiateObserved => "SMB negotiation request",
+            Self::RpcProgramLookupObserved => "RPC program lookup request",
+            Self::RpcProgramListObserved => "RPC program list request",
+            Self::NfsExportListObserved => "NFS export list request",
+        }
+    }
+
+    fn is_server_reply(self) -> bool {
+        matches!(
+            self,
+            Self::HttpResponseObserved
+                | Self::SmtpReplyObserved
+                | Self::IrcWelcomeObserved
+                | Self::VncGreetingObserved
+                | Self::MysqlGreetingObserved
+        )
+    }
+}
+
+fn raw_network_flow(event: &Event) -> bool {
+    event.kind == "network"
+        && matches!(
+            event.action.as_deref(),
+            None | Some("network_flow" | "dns_request_flow" | "dns_reply_flow")
+        )
+}
+
+fn network_scan_candidate(event: &Event) -> bool {
+    event.kind == "network"
+        && matches!(event.action.as_deref(), None | Some("network_flow"))
+        && event.port > 0
 }
 
 #[derive(Deserialize)]
@@ -792,7 +890,7 @@ async fn ingest_network_events(
     state
         .lock()
         .expect("lab state mutex poisoned")
-        .record_network_batch(events)
+        .record_sensor_batch(events)
         .map_err(storage_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -822,8 +920,88 @@ fn network_observation_to_event(input: NetworkObservation) -> Result<Event, Stat
         None => None,
         _ => return Err(StatusCode::BAD_REQUEST),
     };
+    let http_evidence = match (
+        input.service_action,
+        input.http_method.as_deref(),
+        input.http_path.as_deref(),
+    ) {
+        (Some(ServiceAction::HttpRequestObserved), Some(method), Some(path))
+            if input.protocol == "TCP"
+                && matches!(
+                    method,
+                    "GET" | "HEAD" | "POST" | "OPTIONS" | "PUT" | "DELETE" | "TRACE" | "PATCH"
+                )
+                && path.starts_with('/')
+                && path.len() <= 160
+                && path
+                    .bytes()
+                    .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'?' | b'#')) =>
+        {
+            Some((method, path))
+        }
+        (Some(ServiceAction::HttpRequestObserved), _, _) | (_, Some(_), _) | (_, _, Some(_)) => {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        _ => None,
+    };
+    let valid_service = match input.service_action {
+        Some(ServiceAction::SmtpVrfyObserved | ServiceAction::SmtpExpnObserved) => {
+            input.protocol == "TCP" && input.destination_port == Some(25)
+        }
+        Some(ServiceAction::SmtpReplyObserved) => input.source_port == Some(25),
+        Some(ServiceAction::IrcWelcomeObserved) => input.source_port == Some(6667),
+        Some(ServiceAction::VncGreetingObserved) => {
+            matches!(input.source_port, Some(5900..=5999))
+        }
+        Some(ServiceAction::MysqlGreetingObserved) => input.source_port == Some(3306),
+        Some(ServiceAction::SmbNegotiateObserved) => {
+            input.protocol == "TCP" && matches!(input.destination_port, Some(139 | 445))
+        }
+        Some(ServiceAction::RpcProgramListObserved | ServiceAction::RpcProgramLookupObserved) => {
+            matches!(input.protocol.as_str(), "TCP" | "UDP") && input.destination_port == Some(111)
+        }
+        Some(ServiceAction::NfsExportListObserved) => {
+            matches!(input.protocol.as_str(), "TCP" | "UDP")
+        }
+        _ => true,
+    };
+    let from_server = input
+        .service_action
+        .is_some_and(ServiceAction::is_server_reply);
+    let http_response = matches!(
+        input.service_action,
+        Some(ServiceAction::HttpResponseObserved)
+    );
+    let valid_service_status = match input.service_action {
+        Some(ServiceAction::HttpResponseObserved) => {
+            matches!(input.service_status, Some(100..=599))
+        }
+        Some(ServiceAction::SmtpReplyObserved) => matches!(input.service_status, Some(252 | 502)),
+        _ => input.service_status.is_none(),
+    };
+    let valid_dns_flow = match (input.dns_request, input.dns_reply) {
+        (false, false) => true,
+        (true, true) => false,
+        (request, _) => {
+            let dns_port = if request {
+                input.destination_port
+            } else {
+                input.source_port
+            };
+            input.service_action.is_none()
+                && dns_port == Some(53)
+                && matches!(input.protocol.as_str(), "TCP" | "UDP")
+        }
+    };
     if input.source_ip.parse::<IpAddr>().is_err()
         || input.destination_ip.parse::<IpAddr>().is_err()
+        || !valid_service
+        || !valid_service_status
+        || (from_server
+            && (input.protocol != "TCP"
+                || input.direction != "outbound"
+                || input.source_port.is_none()))
+        || !valid_dns_flow
         || !valid_protocol
         || !valid_direction
         || (input.protocol == "DNS" && !input.dns_query.as_deref().is_some_and(valid_dns_name))
@@ -869,7 +1047,20 @@ fn network_observation_to_event(input: NetworkObservation) -> Result<Event, Stat
     } else {
         "flow"
     };
-    let detail = if is_dns {
+    let detail = if let Some((method, path)) = http_evidence {
+        format!("{method} {path}")
+    } else if let Some(action) = input.service_action {
+        let (server, port) = if from_server {
+            (&input.source_ip, input.source_port.unwrap_or_default())
+        } else {
+            (&input.destination_ip, destination_port)
+        };
+        let description = action.description();
+        match input.service_status {
+            Some(code) => format!("{description} {code} from {server}:{port}"),
+            None => format!("{description} on {server}:{port}"),
+        }
+    } else if is_dns {
         format!(
             "DNS query {} ({}) {} → {}",
             dns_query.as_deref().unwrap_or_default(),
@@ -900,12 +1091,30 @@ fn network_observation_to_event(input: NetworkObservation) -> Result<Event, Stat
         kind: if is_dns { "dns" } else { "network" }.to_owned(),
         detail,
         port: destination_port,
-        action: Some(if is_dns { "dns_query" } else { "network_flow" }.to_owned()),
-        outcome: firewall_outcome.map(|(outcome, _)| outcome.to_owned()),
+        status: input.service_status.filter(|_| http_response),
+        action: Some(
+            input
+                .service_action
+                .map(ServiceAction::action)
+                .unwrap_or(if is_dns {
+                    "dns_query"
+                } else if input.dns_request {
+                    "dns_request_flow"
+                } else if input.dns_reply {
+                    "dns_reply_flow"
+                } else {
+                    "network_flow"
+                })
+                .to_owned(),
+        ),
+        outcome: firewall_outcome
+            .map(|(outcome, _)| outcome.to_owned())
+            .or_else(|| input.service_action.map(|_| "Observed".to_owned())),
         reason: firewall_outcome.map(|(_, reason)| reason.to_owned()),
         target: Some(
-            dns_query
-                .as_deref()
+            http_evidence
+                .map(|(_, path)| path)
+                .or(dns_query.as_deref())
                 .unwrap_or(&input.destination_ip)
                 .to_owned(),
         ),
@@ -1281,6 +1490,68 @@ async fn ingest_host_event(
     StatusCode::NO_CONTENT
 }
 
+async fn ingest_endpoint_auth(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(input): Json<EndpointAuth>,
+) -> StatusCode {
+    let Ok(token) = std::env::var("AUTHLENS_ENDPOINT_TOKEN") else {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    };
+    if !valid_token(&token)
+        || headers
+            .get("x-endpoint-token")
+            .and_then(|value| value.to_str().ok())
+            != Some(&token)
+    {
+        return StatusCode::UNAUTHORIZED;
+    }
+    if !valid_identifier(&input.endpoint_id, 64)
+        || !valid_identifier(&input.account, 64)
+        || input.endpoint_address.is_unspecified()
+        || input.endpoint_address.is_multicast()
+        || input.client_address.is_unspecified()
+        || input.client_address.is_multicast()
+        || input.received_at_ms == 0
+        || !valid_hex(&input.sensor_session_id, 24)
+        || input.sensor_sequence == 0
+        || input.sensor_sequence > i64::MAX as u64
+    {
+        return StatusCode::BAD_REQUEST;
+    }
+
+    let outcome = input.outcome.outcome();
+    let event = Event {
+        at_ms: input.received_at_ms.min(now_ms()),
+        source: input.client_address.to_string(),
+        destination_ip: Some(input.endpoint_address.to_string()),
+        kind: "host".to_owned(),
+        detail: format!("SSH · {}", input.outcome.label()),
+        action: Some(if outcome == "failed" { "ssh_login_failed" } else { "ssh_login_succeeded" }.to_owned()),
+        actor: Some(input.account),
+        outcome: Some(outcome.to_owned()),
+        reason: Some("Login outcome reported in unauthenticated legacy syslog; timestamp is collector receipt".to_owned()),
+        endpoint_id: Some(input.endpoint_id.clone()),
+        target: Some(input.endpoint_id),
+        source_sensor: Some("Legacy syslog (SSH)".to_owned()),
+        host_channel: Some("sshd".to_owned()),
+        sensor_session_id: Some(input.sensor_session_id),
+        sensor_sequence: Some(input.sensor_sequence),
+        ..Event::default()
+    };
+    match tokio::task::spawn_blocking(move || {
+        state
+            .lock()
+            .expect("lab state mutex poisoned")
+            .record_sensor_batch(vec![event])
+    })
+    .await
+    {
+        Ok(Ok(())) => StatusCode::NO_CONTENT,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1477,7 +1748,8 @@ impl LabState {
             CREATE INDEX IF NOT EXISTS events_source_sequence ON events(json_extract(json, '$.source'), sequence);
             CREATE INDEX IF NOT EXISTS events_kind_sequence ON events(json_extract(json, '$.kind'), sequence);
             CREATE INDEX IF NOT EXISTS events_time_sequence ON events(json_extract(json, '$.atMs'), sequence);
-            CREATE INDEX IF NOT EXISTS events_session_kind_sequence ON events(json_extract(json, '$.monitorSessionId'), json_extract(json, '$.kind'), sequence);",
+            CREATE INDEX IF NOT EXISTS events_session_kind_sequence ON events(json_extract(json, '$.monitorSessionId'), json_extract(json, '$.kind'), sequence);
+            CREATE INDEX IF NOT EXISTS events_endpoint_sequence ON events(json_extract(json, '$.endpointId'), sequence) WHERE json_extract(json, '$.endpointId') IS NOT NULL;",
             )
             .map_err(io::Error::other)?;
         let has_session_id = {
@@ -1669,7 +1941,7 @@ impl LabState {
             .map_err(io::Error::other)
     }
 
-    fn record_network_batch(&mut self, events: Vec<Event>) -> io::Result<()> {
+    fn record_sensor_batch(&mut self, events: Vec<Event>) -> io::Result<()> {
         let mut prepared = Vec::with_capacity(events.len());
         let mut seen_in_batch = HashSet::new();
         for mut event in events {
@@ -1720,7 +1992,7 @@ impl LabState {
         let mut events = self
             .events
             .iter()
-            .filter(|event| event.kind == "network")
+            .filter(|event| network_scan_candidate(event))
             .collect::<Vec<_>>();
         events.sort_by_key(|event| event.sequence);
         for event in events {
@@ -1735,7 +2007,7 @@ impl LabState {
         self.live_signal_events = self
             .events
             .iter()
-            .filter(|event| event.kind != "network")
+            .filter(|event| !raw_network_flow(event))
             .take(MAX_EVENTS)
             .cloned()
             .collect();
@@ -1819,7 +2091,7 @@ impl LabState {
             rule_events.push_front(event.clone());
             rule_events.truncate(MAX_ANALYSIS_EVENTS);
         }
-        if event.kind != "network" {
+        if !raw_network_flow(&event) {
             self.live_signal_events.push_front(event.clone());
             self.live_signal_events.truncate(MAX_EVENTS);
         }
@@ -1963,11 +2235,21 @@ impl LabState {
             self.detect_transfer_activity(&event);
             self.detect_admin_export(&event);
         } else if event.kind == "host" {
-            self.detect_host_signal(&event);
+            if event.endpoint_id.is_some() {
+                self.detect_endpoint_auth(&event);
+            } else {
+                self.detect_host_signal(&event);
+            }
         } else if event.kind == "network" {
-            self.detect_network_scan(&event);
-            self.detect_dns_service_volume(&event);
-            self.detect_alternative_protocol_volume(&event);
+            if raw_network_flow(&event) {
+                if network_scan_candidate(&event) {
+                    self.detect_network_scan(&event);
+                }
+                self.detect_dns_service_volume(&event);
+                self.detect_alternative_protocol_volume(&event);
+            } else {
+                self.detect_network_service_signal(&event);
+            }
         } else if event.kind == "dns" {
             self.detect_dns_activity(&event);
         }
@@ -2187,6 +2469,172 @@ impl LabState {
                 port_count, destination_count
             ),
             event_count,
+        );
+    }
+
+    fn detect_network_service_signal(&mut self, event: &Event) {
+        let (Some(action), Some(target)) =
+            (event.action.as_deref(), event.destination_ip.as_deref())
+        else {
+            return;
+        };
+        let (rule, title, severity, matching_actions): (_, _, _, &[_]) = match action {
+            "http_request_observed" => (
+                "passive-http-paths",
+                "Possible HTTP path enumeration",
+                "Medium",
+                &["http_request_observed"],
+            ),
+            "smb_negotiate_observed" => (
+                "smb-discovery",
+                "Possible SMB service probing",
+                "Medium",
+                &["smb_negotiate_observed"],
+            ),
+            "rpc_program_list_observed" | "rpc_program_lookup_observed" => (
+                "rpc-discovery",
+                "RPC service discovery requests",
+                "Medium",
+                &["rpc_program_list_observed", "rpc_program_lookup_observed"],
+            ),
+            "nfs_export_list_observed" => (
+                "nfs-export-discovery",
+                "NFS export list requested",
+                "Info",
+                &["nfs_export_list_observed"],
+            ),
+            "smtp_vrfy_observed" | "smtp_expn_observed" => (
+                "smtp-enumeration",
+                "Possible SMTP account enumeration",
+                "Medium",
+                &["smtp_vrfy_observed", "smtp_expn_observed"],
+            ),
+            _ => return,
+        };
+        let observed: Vec<_> = self
+            .live_signal_events
+            .iter()
+            .filter(|item| {
+                item.source == event.source
+                    && item.destination_ip == event.destination_ip
+                    && item.at_ms <= event.at_ms
+                    && event.at_ms - item.at_ms <= 60_000
+                    && (rule != "passive-http-paths" || item.port == event.port)
+                    && item
+                        .action
+                        .as_deref()
+                        .is_some_and(|action| matching_actions.contains(&action))
+            })
+            .collect();
+        let (key, evidence) = match rule {
+            "passive-http-paths" => {
+                let distinct = observed
+                    .iter()
+                    .filter_map(|item| item.target.as_deref())
+                    .filter(|path| {
+                        !path.rsplit_once('.').is_some_and(|(_, ext)| {
+                            matches!(
+                                ext,
+                                "css"
+                                    | "js"
+                                    | "png"
+                                    | "jpg"
+                                    | "jpeg"
+                                    | "gif"
+                                    | "svg"
+                                    | "ico"
+                                    | "woff"
+                                    | "woff2"
+                            )
+                        })
+                    })
+                    .collect::<HashSet<_>>()
+                    .len();
+                if distinct < 6 {
+                    return;
+                }
+                (
+                    format!("{rule}:{}:{target}:{}", event.source, event.port),
+                    format!(
+                        "{distinct} distinct non-asset HTTP request paths in 60 seconds on {target}:{}.",
+                        event.port
+                    ),
+                )
+            }
+            "smb-discovery" => {
+                let ports: HashSet<_> = observed.iter().map(|item| item.port).collect();
+                if ports.len() < 2 {
+                    return;
+                }
+                (
+                    format!("{rule}:{}:{target}", event.source),
+                    format!(
+                        "{} SMB negotiation requests to {target} on TCP 139 and 445 in 60 seconds",
+                        observed.len()
+                    ),
+                )
+            }
+            "rpc-discovery" => {
+                let lists = observed
+                    .iter()
+                    .filter(|item| item.action.as_deref() == Some("rpc_program_list_observed"))
+                    .count();
+                let lookups = observed.len() - lists;
+                if lists == 0 && lookups < 6 {
+                    return;
+                }
+                (
+                    format!("{rule}:{}:{target}", event.source),
+                    format!(
+                        "{lists} RPC program-list requests and {lookups} program lookups to {target}:111 in 60 seconds"
+                    ),
+                )
+            }
+            "smtp-enumeration" => {
+                if observed.len() < 3 {
+                    return;
+                }
+                let verify = observed
+                    .iter()
+                    .filter(|item| item.action.as_deref() == Some("smtp_vrfy_observed"))
+                    .count();
+                let expand = observed.len() - verify;
+                (
+                    format!("{rule}:{}:{target}", event.source),
+                    format!(
+                        "{verify} VRFY and {expand} EXPN requests to the same SMTP service in 60 seconds"
+                    ),
+                )
+            }
+            _ => (
+                format!("{rule}:{}:{target}", event.source),
+                format!(
+                    "{} NFS mount service export-list requests to {target} in 60 seconds. Responses were not collected.",
+                    observed.len()
+                ),
+            ),
+        };
+        if self
+            .findings
+            .iter()
+            .any(|finding| finding.id == key && event.at_ms.saturating_sub(finding.last_ms) < 2_000)
+        {
+            return;
+        }
+        let count = observed.len();
+        let event_ids = observed
+            .iter()
+            .take(100)
+            .map(|item| item.sequence)
+            .collect();
+        self.upsert_with_evidence(
+            key,
+            title,
+            severity,
+            event,
+            evidence,
+            count,
+            Some(event_ids),
         );
     }
 
@@ -2696,6 +3144,43 @@ impl LabState {
         }
     }
 
+    fn detect_endpoint_auth(&mut self, event: &Event) {
+        let (Some(endpoint), Some(account), Some("ssh_login_succeeded")) = (
+            event.endpoint_id.as_deref(),
+            event.actor.as_deref(),
+            event.action.as_deref(),
+        ) else {
+            return;
+        };
+        let failures: Vec<_> = self
+            .host_rule_events
+            .iter()
+            .filter(|item| {
+                item.sequence < event.sequence
+                    && item.endpoint_id.as_deref() == Some(endpoint)
+                    && item.actor.as_deref() == Some(account)
+                    && item.source == event.source
+                    && item.at_ms <= event.at_ms
+                    && event.at_ms - item.at_ms <= 600_000
+            })
+            .take_while(|item| item.action.as_deref() == Some("ssh_login_failed"))
+            .map(|item| item.sequence)
+            .collect();
+        if failures.len() < 5 {
+            return;
+        }
+        let count = failures.len();
+        let ids = std::iter::once(event.sequence)
+            .chain(failures.into_iter().take(99))
+            .collect();
+        self.upsert_with_evidence(
+            format!("ssh-followup:{endpoint}:{account}:{}", event.source),
+            "SSH sign-in after repeated failures", "Medium", event,
+            format!("{endpoint} reported a successful SSH sign-in for {account} after {count} failed attempts from the same client in 10 minutes. Verify against the endpoint or network evidence."),
+            count + 1, Some(ids),
+        );
+    }
+
     fn detect_host_signal(&mut self, event: &Event) {
         let Some(signal) = event.action.as_deref() else {
             return;
@@ -2858,7 +3343,7 @@ impl LabState {
                 event.target.as_deref().unwrap_or(""),
                 "Atomic Red Team test",
             )
-        } else if event.kind == "host" {
+        } else if event.kind == "host" && event.endpoint_id.is_none() {
             host_finding_mapping(event.action.as_deref().unwrap_or_default())
         } else {
             finding_mapping(&id)
@@ -2870,6 +3355,11 @@ impl LabState {
                 self.rule_events(&event.kind)
                     .iter()
                     .find(|item| item.sequence == *sequence)
+                    .or_else(|| {
+                        self.live_signal_events
+                            .iter()
+                            .find(|item| item.sequence == *sequence)
+                    })
                     .map(|item| item.at_ms)
             })
             .unwrap_or(event.at_ms);
@@ -3032,7 +3522,7 @@ impl LabState {
                 } else if id.starts_with("application-exhaustion:") {
                     item.kind == "http"
                 } else if id.starts_with("network-scan:") {
-                    item.kind == "network"
+                    network_scan_candidate(item)
                 } else if id.starts_with("dns-service-volume:") {
                     item.kind == "network"
                         && item.source == event.source
@@ -3060,7 +3550,7 @@ impl LabState {
         let network_count = self
             .events
             .iter()
-            .filter(|event| event.kind == "network")
+            .filter(|event| raw_network_flow(event))
             .count();
         let other_count = self.live_signal_events.len();
         let mut network_limit = network_count.min(MAX_LIVE_NETWORK_EVENTS);
@@ -3075,7 +3565,7 @@ impl LabState {
         let network_events = self
             .events
             .iter()
-            .filter(|event| event.kind == "network")
+            .filter(|event| raw_network_flow(event))
             .take(network_limit)
             .cloned();
         let other_events = self.live_signal_events.iter().take(other_limit).cloned();
@@ -3143,6 +3633,7 @@ impl LabState {
             .as_ref()
             .ok_or_else(|| io::Error::other("archive unavailable"))?;
         let limit = query.limit.unwrap_or(100).clamp(1, 200);
+        let flow_address = query.flow_address.map(|address| address.to_string());
         let session_id = if query.all_sessions {
             None
         } else {
@@ -3153,20 +3644,28 @@ impl LabState {
             && query.source.is_none()
             && query.kind.is_none()
             && query.destination.is_none()
+            && query.endpoint_id.is_none()
+            && flow_address.is_none()
             && query.from_ms.is_none()
             && query.to_ms.is_none()
             && text.is_none()
         {
             "SELECT json FROM events WHERE sequence < ?1 AND sequence >= ?2
-             AND json_extract(json, '$.monitorSessionId') = ?3 ORDER BY sequence DESC LIMIT ?10"
+             AND json_extract(json, '$.monitorSessionId') = ?3
+             AND ?11 IS NULL AND ?12 IS NULL ORDER BY sequence DESC LIMIT ?10"
         } else {
             "SELECT json FROM events WHERE sequence < ?1 AND sequence >= ?2
             AND (?3 IS NULL OR json_extract(json, '$.monitorSessionId') = ?3)
             AND (?4 IS NULL OR json_extract(json, '$.source') = ?4)
-            AND (?5 IS NULL OR json_extract(json, '$.kind') = ?5)
+            AND (?5 IS NULL OR json_extract(json, '$.kind') = ?5
+                 OR (?5 = 'http' AND json_extract(json, '$.action') IN
+                    ('http_request_observed', 'http_response_observed')))
             AND (?6 IS NULL OR json_extract(json, '$.destinationIp') = ?6)
             AND (?7 IS NULL OR json_extract(json, '$.atMs') >= ?7)
             AND (?8 IS NULL OR json_extract(json, '$.atMs') <= ?8)
+            AND (?11 IS NULL OR json_extract(json, '$.endpointId') = ?11)
+            AND (?12 IS NULL OR (json_extract(json, '$.kind') IN ('network', 'connection', 'dns', 'icmp')
+                     AND (json_extract(json, '$.source') = ?12 OR json_extract(json, '$.destinationIp') = ?12)))
             AND (?9 IS NULL OR (
                 instr(lower(coalesce(json_extract(json, '$.detail'), '')), lower(?9)) > 0 OR
                 instr(lower(coalesce(json_extract(json, '$.action'), '')), lower(?9)) > 0 OR
@@ -3199,7 +3698,9 @@ impl LabState {
                     query.from_ms,
                     query.to_ms,
                     text,
-                    limit + 1
+                    limit + 1,
+                    query.endpoint_id,
+                    flow_address,
                 ],
                 |row| row.get::<_, String>(0),
             )
@@ -3819,9 +4320,34 @@ impl LabState {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(io::Error::other)?
         };
+        let endpoints = {
+            let mut statement = archive.prepare(
+                "SELECT json_extract(events.json, '$.endpointId'), json_extract(events.json, '$.destinationIp'),
+                        json_extract(events.json, '$.atMs')
+                 FROM events JOIN (
+                     SELECT MAX(sequence) AS last_sequence FROM events
+                     WHERE json_extract(json, '$.endpointId') IS NOT NULL
+                     GROUP BY json_extract(json, '$.endpointId')
+                     ORDER BY last_sequence DESC LIMIT 128
+                 ) AS latest ON events.sequence = latest.last_sequence
+                 ORDER BY events.sequence DESC"
+            ).map_err(io::Error::other)?;
+            statement
+                .query_map([], |row| {
+                    Ok(ObservedEndpoint {
+                        id: row.get(0)?,
+                        address: row.get(1)?,
+                        last_seen_ms: row.get(2)?,
+                    })
+                })
+                .map_err(io::Error::other)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(io::Error::other)?
+        };
         Ok(OperationalHealth {
             sensors,
             assets,
+            endpoints,
             archive_errors: self.archive_errors + self.writer_errors.load(Ordering::Relaxed),
             active_session_id: self.session_id.clone(),
             sensor_heartbeats: Vec::new(),
@@ -3882,7 +4408,8 @@ impl LabState {
             .query_row(
                 "SELECT COUNT(*) FROM events
                  WHERE json_extract(json, '$.monitorSessionId')=?1
-                   AND json_extract(json, '$.kind')='http'
+                   AND (json_extract(json, '$.kind')='http'
+                        OR json_extract(json, '$.action')='http_response_observed')
                    AND json_extract(json, '$.status') >= 400",
                 [id],
                 |row| row.get(0),
@@ -4171,6 +4698,15 @@ impl LabState {
 const RULE_CATALOG: &[(&str, &str, &str)] = &[
     ("ports", "TCP connect scan", "Medium"),
     ("network-scan", "Network service discovery", "Medium"),
+    (
+        "passive-http-paths",
+        "Passive HTTP path enumeration",
+        "Medium",
+    ),
+    ("smb-discovery", "SMB service probing", "Medium"),
+    ("rpc-discovery", "RPC service discovery requests", "Medium"),
+    ("nfs-export-discovery", "NFS export list requests", "Info"),
+    ("smtp-enumeration", "SMTP account enumeration", "Medium"),
     ("icmp-echo", "Repeated blocked ICMP echo", "Medium"),
     ("http-burst", "Rapid web probing", "Medium"),
     ("web-recon", "Correlated web reconnaissance", "High"),
@@ -4179,6 +4715,11 @@ const RULE_CATALOG: &[(&str, &str, &str)] = &[
     ("sql-injection", "SQL injection pattern", "Medium"),
     ("bank-login", "Password guessing", "Medium"),
     ("bank-followup", "Failed login followed by success", "High"),
+    (
+        "ssh-followup",
+        "SSH sign-in after repeated failures",
+        "Medium",
+    ),
     ("credential-stuffing", "Credential stuffing", "Medium"),
     ("session-context", "Session context anomaly", "Medium"),
     ("cookie-tamper", "Session cookie tampering", "Medium"),
@@ -4254,8 +4795,13 @@ fn finding_mapping(id: &str) -> (&'static str, &'static str) {
         ("T1657", "Financial Theft")
     } else if id.starts_with("application-exhaustion:") {
         ("T1499.003", "Application Exhaustion Flood")
-    } else if id.starts_with("network-scan:") {
+    } else if id.starts_with("network-scan:")
+        || id.starts_with("smb-discovery:")
+        || id.starts_with("rpc-discovery:")
+    {
         ("T1046", "Network Service Discovery")
+    } else if id.starts_with("nfs-export-discovery:") {
+        ("T1135", "Network Share Discovery")
     } else if id.starts_with("dns-unusual:") || id.starts_with("dns-beacon:") {
         ("T1071.004", "Application Layer Protocol: DNS")
     } else if id.starts_with("dns-service-volume:") {
@@ -4264,7 +4810,7 @@ fn finding_mapping(id: &str) -> (&'static str, &'static str) {
         ("T1048", "Exfiltration Over Alternative Protocol")
     } else if id.starts_with("session-context:") {
         ("T1550.004", "Web Session Cookie Use")
-    } else if id.starts_with("bank-followup:") {
+    } else if id.starts_with("bank-followup:") || id.starts_with("ssh-followup:") {
         ("T1078", "Valid Accounts")
     } else if id.starts_with("bank-login:") {
         ("T1110.001", "Password Guessing")
@@ -4274,7 +4820,10 @@ fn finding_mapping(id: &str) -> (&'static str, &'static str) {
         ("T1018", "Remote System Discovery")
     } else if id.starts_with("http-burst:") {
         ("T1595", "Active Scanning")
-    } else if id.starts_with("web-recon:") || id.starts_with("paths:") {
+    } else if id.starts_with("web-recon:")
+        || id.starts_with("paths:")
+        || id.starts_with("passive-http-paths:")
+    {
         ("T1595.003", "Wordlist Scanning")
     } else if id.starts_with("account-enum:") {
         ("", "Object-ID Enumeration")
@@ -4655,6 +5204,10 @@ async fn archive_events(
     Query(query): Query<EventPageQuery>,
 ) -> ApiResult<EventPage> {
     if query.query.as_ref().is_some_and(|value| value.len() > 200)
+        || query
+            .endpoint_id
+            .as_deref()
+            .is_some_and(|id| !valid_identifier(id, 64))
         || query.source.as_ref().is_some_and(|value| value.len() > 64)
         || query
             .destination
@@ -5176,6 +5729,10 @@ async fn main() -> std::io::Result<()> {
         )
         .route("/api/lab-event", post(ingest))
         .route("/api/host-event", post(ingest_host_event))
+        .route(
+            "/api/endpoint-auth",
+            post(ingest_endpoint_auth).layer(DefaultBodyLimit::max(2048)),
+        )
         .route("/api/network-event", post(ingest_network_event))
         .route(
             "/api/network-events",
@@ -5913,6 +6470,246 @@ mod tests {
         );
 
         drop(restored);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn smtp_enumeration_links_commands_without_counting_server_replies() {
+        let mut lab = LabState::default();
+        let time = now_ms();
+        let observe = |sequence, action, source, dest, from, to, status: Option<u16>| {
+            let input = serde_json::from_value(serde_json::json!({
+                "sourceIp": source,
+                "destinationIp": dest,
+                "sourcePort": from,
+                "destinationPort": to,
+                "protocol": "TCP",
+                "direction": if from == 25 { "outbound" } else { "inbound" },
+                "serviceAction": action,
+                "serviceStatus": status,
+                "observedAtMs": time,
+                "sensorSessionId": "000000000000000000000005",
+                "sensorSequence": sequence
+            }))
+            .unwrap();
+            network_observation_to_event(input)
+        };
+        let client = "192.0.2.5";
+        let server = "192.0.2.10";
+        let client_port = 41000;
+        for sequence in 1..=2 {
+            lab.record(
+                observe(
+                    sequence,
+                    "smtp_vrfy_observed",
+                    client,
+                    server,
+                    client_port,
+                    25,
+                    None,
+                )
+                .unwrap(),
+            );
+        }
+        let reply = observe(
+            3,
+            "smtp_reply_observed",
+            server,
+            client,
+            25,
+            client_port,
+            Some(252),
+        )
+        .unwrap();
+        assert!(reply.detail.contains("252"));
+        assert_eq!(reply.status, None);
+        lab.record(reply);
+        assert!(lab.findings.is_empty());
+        lab.record(
+            observe(
+                4,
+                "smtp_expn_observed",
+                client,
+                server,
+                client_port,
+                25,
+                None,
+            )
+            .unwrap(),
+        );
+        let finding = &lab.findings[0];
+        assert_eq!(finding.id, "smtp-enumeration:192.0.2.5:192.0.2.10");
+        assert_eq!(finding.event_ids, vec![4, 2, 1]);
+        assert!(
+            observe(
+                5,
+                "smtp_reply_observed",
+                server,
+                client,
+                26,
+                client_port,
+                Some(252)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn network_scan_excludes_parsed_dns_queries_but_keeps_unclassified_port_53() {
+        let mut lab = LabState::default();
+        let time = now_ms();
+        let source = "192.0.2.5";
+        let target = "192.0.2.10";
+        for port in 8000..8009 {
+            let mut flow = event(time, source, "network", "", port, None);
+            flow.destination_ip = Some(target.into());
+            lab.record(flow);
+        }
+
+        let query = serde_json::from_value(serde_json::json!({
+            "sourceIp": source,
+            "destinationIp": "192.0.2.53",
+            "sourcePort": 40357,
+            "destinationPort": 53,
+            "protocol": "UDP",
+            "direction": "inbound",
+            "dnsRequest": true,
+            "observedAtMs": time,
+            "sensorSessionId": "000000000000000000000005",
+            "sensorSequence": 1
+        }))
+        .unwrap();
+        lab.record(network_observation_to_event(query).unwrap());
+        assert!(lab.findings.is_empty());
+        let dns_sequence = lab.events.front().unwrap().sequence;
+        assert!(raw_network_flow(lab.events.front().unwrap()));
+
+        lab.rebuild_network_scan_windows();
+        let mut probe = event(time, source, "network", "", 53, None);
+        probe.destination_ip = Some(target.into());
+        lab.record(probe);
+
+        let finding = &lab.findings[0];
+        assert_eq!(finding.id, format!("network-scan:{source}"));
+        assert_eq!(finding.count, 10);
+        assert!(
+            finding
+                .evidence
+                .starts_with("10 distinct destination ports across 1 ")
+        );
+        assert_eq!(finding.event_ids.len(), 10);
+        assert!(!finding.event_ids.contains(&dns_sequence));
+    }
+
+    #[test]
+    fn passive_service_findings_keep_target_context_and_ignore_dns_replies() {
+        let mut lab = LabState::default();
+        let time = now_ms();
+        for port in 40000..40012 {
+            let mut reply = event(time, "192.0.2.53", "network", "DNS reply", port, None);
+            reply.destination_ip = Some("192.0.2.10".into());
+            reply.source_port = Some(53);
+            reply.action = Some("dns_reply_flow".into());
+            lab.record(reply);
+        }
+        assert!(lab.findings.is_empty());
+
+        let observe = |lab: &mut LabState, target: &str, port, action, path: Option<String>| {
+            let mut request = event(time, "192.0.2.5", "network", action, port, None);
+            request.destination_ip = Some(target.into());
+            request.action = Some(action.into());
+            request.target = path;
+            lab.record(request);
+        };
+        for i in 0..6 {
+            let target = if i < 3 { "192.0.2.10" } else { "192.0.2.11" };
+            observe(
+                &mut lab,
+                target,
+                80,
+                "http_request_observed",
+                Some(format!("/page-{i}")),
+            );
+        }
+        assert!(lab.findings.is_empty());
+        for i in 3..6 {
+            observe(
+                &mut lab,
+                "192.0.2.10",
+                80,
+                "http_request_observed",
+                Some(format!("/page-{i}")),
+            );
+        }
+        observe(&mut lab, "192.0.2.10", 139, "smb_negotiate_observed", None);
+        observe(&mut lab, "192.0.2.10", 445, "smb_negotiate_observed", None);
+        observe(
+            &mut lab,
+            "192.0.2.10",
+            111,
+            "rpc_program_list_observed",
+            None,
+        );
+        observe(
+            &mut lab,
+            "192.0.2.10",
+            50_000,
+            "nfs_export_list_observed",
+            None,
+        );
+        for (key, references) in [
+            ("passive-http-paths", 6),
+            ("smb-discovery", 2),
+            ("rpc-discovery", 1),
+            ("nfs-export-discovery", 1),
+        ] {
+            let finding = lab
+                .findings
+                .iter()
+                .find(|finding| rule_key(&finding.id) == key)
+                .unwrap();
+            assert_eq!(finding.event_ids.len(), references);
+        }
+        assert_eq!(lab.findings.len(), 4);
+    }
+
+    #[test]
+    fn ssh_findings_and_history_follow_endpoint_identity_across_address_changes() {
+        let path =
+            std::env::temp_dir().join(format!("authlens-endpoint-{}.sqlite3", new_session_id()));
+        let mut lab = LabState::load(path.clone()).unwrap();
+        let time = now_ms();
+        let ssh = |endpoint: &str, address: &str, action: &str| Event {
+            at_ms: time,
+            source: "192.0.2.8".into(),
+            kind: "host".into(),
+            endpoint_id: Some(endpoint.into()),
+            destination_ip: Some(address.into()),
+            actor: Some("analyst".into()),
+            action: Some(action.into()),
+            ..Event::default()
+        };
+        for _ in 0..5 {
+            lab.record(ssh("host-a", "192.0.2.10", "ssh_login_failed"));
+        }
+        lab.record(ssh("host-b", "192.0.2.10", "ssh_login_succeeded"));
+        assert!(lab.findings.is_empty());
+        lab.record(ssh("host-a", "192.0.2.11", "ssh_login_succeeded"));
+        assert_eq!(lab.findings.len(), 1);
+        assert_eq!(lab.findings[0].event_ids, [7, 5, 4, 3, 2, 1]);
+        let page = lab
+            .event_page(EventPageQuery {
+                endpoint_id: Some("host-a".into()),
+                all_sessions: true,
+                ..EventPageQuery::default()
+            })
+            .unwrap();
+        assert_eq!(page.events.len(), 6);
+        assert_eq!(
+            lab.operational_health().unwrap().endpoints[0].address,
+            "192.0.2.11"
+        );
+        drop(lab);
         let _ = fs::remove_file(path);
     }
 

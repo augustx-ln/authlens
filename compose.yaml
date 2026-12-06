@@ -3,6 +3,7 @@ services:
     build: .
     environment:
       LAB_BIND_IP: ${LAB_BIND_IP:-127.0.0.1}
+      AUTHLENS_ENDPOINT_TOKEN: ${AUTHLENS_ENDPOINT_TOKEN:-}
       AUTHLENS_DB_PATH: /data/authlens-live-state.sqlite3
       SQLITE_TMPDIR: /data
     volumes:

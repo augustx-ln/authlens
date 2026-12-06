@@ -1,14 +1,65 @@
 import { useEffect, useMemo, useState } from 'react'
+import { activityLabel } from './liveActivity.ts'
 import './SystemHealth.css'
 
 type Sensor = { name: string; sensorSessionId: string; source: string; eventCount: number; firstSequence: number; lastSequence: number; sequenceGaps: number; lastSeenMs: number; status: 'active' | 'quiet' | 'stale' }
 type Asset = { address: string; roles: string; eventCount: number; firstSeenMs: number; lastSeenMs: number; protocols: string }
 type SensorHeartbeat = { sensor: string; receivedMs: number; pendingBatches?: number; oldestQueuedMs?: number; readErrors?: number }
-type Health = { sensors: Sensor[]; assets: Asset[]; archiveErrors: number; activeSessionId: string; sensorHeartbeats?: SensorHeartbeat[]; expectSensors?: boolean }
+type ObservedEndpoint = { id: string; address: string; lastSeenMs: number }
+type Health = { sensors: Sensor[]; assets: Asset[]; endpoints?: ObservedEndpoint[]; archiveErrors: number; activeSessionId: string; sensorHeartbeats?: SensorHeartbeat[]; expectSensors?: boolean }
 type SensorFilter = 'all' | Sensor['status']
 
 const observedAt = (value: number) => new Date(value).toLocaleString()
 const filters: SensorFilter[] = ['all', 'active', 'quiet', 'stale']
+
+type EndpointEvent = { sequence: number; atMs: number; kind: string; detail: string; action?: string; source: string; destinationIp?: string; actor?: string; outcome?: string; reason?: string }
+type EndpointPage = { events: EndpointEvent[]; hasMore: boolean }
+
+function EndpointTimeline({ endpoint }: { endpoint: ObservedEndpoint }) {
+  const [mode, setMode] = useState<'host' | 'network'>('host')
+  const [before, setBefore] = useState<number>()
+  const [refresh, setRefresh] = useState(0)
+  const [result, setResult] = useState<EndpointPage | string | null>(null)
+  const filter = mode === 'host' ? endpoint.id : endpoint.address
+
+  useEffect(() => {
+    const controller = new AbortController()
+    const params = new URLSearchParams({ allSessions: 'true', limit: '30' })
+    params.set(mode === 'host' ? 'endpointId' : 'flowAddress', filter)
+    if (before != null) params.set('before', String(before))
+    void fetch(`/api/events?${params}`, { cache: 'no-store', signal: controller.signal })
+      .then(response => {
+        if (!response.ok) throw new Error(`Could not load the timeline (HTTP ${response.status}).`)
+        return response.json() as Promise<EndpointPage>
+      })
+      .then(page => { if (!controller.signal.aborted) setResult(page) })
+      .catch(error => { if (!controller.signal.aborted) setResult(error.message) })
+    return () => controller.abort()
+  }, [before, filter, mode, refresh])
+
+  const page = typeof result === 'string' ? null : result
+
+  return <>
+    <div className="system-sensor-controls system-endpoint-controls">
+      <div className="system-sensor-filters" role="group" aria-label="Endpoint evidence">
+        <button type="button" aria-pressed={mode === 'host'} onClick={() => { if (mode !== 'host') { setMode('host'); setBefore(undefined); setResult(null) } }}>Host events</button>
+        <button type="button" aria-pressed={mode === 'network'} onClick={() => { if (mode !== 'network') { setMode('network'); setBefore(undefined); setResult(null) } }}>Network at {endpoint.address}</button>
+      </div>
+      <div className="system-sensor-filters" role="group" aria-label="Timeline pages">
+        <button type="button" onClick={() => { setBefore(undefined); setResult(null); setRefresh(value => value + 1) }}>Newest</button>
+        {page?.hasMore && <button type="button" onClick={() => { setBefore(page.events.at(-1)?.sequence); setResult(null) }}>Older</button>}
+      </div>
+    </div>
+    <div className="system-assets-scroll system-endpoint-events">
+      {typeof result === 'string' || !page?.events.length
+        ? <p className="system-health-empty" role="status">{result === null ? 'Loading endpoint timeline…' : typeof result === 'string' ? result : 'No archived events match this view.'}</p>
+        : page.events.map(event => <details key={event.sequence}>
+          <summary><time>{observedAt(event.atMs)}</time><strong>{activityLabel(event)}</strong><span>{event.actor || event.source}</span><span>{event.outcome || `#${event.sequence}`}</span></summary>
+          <div className="system-endpoint-event-detail"><span>{event.source}{event.destinationIp && ` → ${event.destinationIp}`} · #{event.sequence}</span><p>{event.detail}</p>{event.reason && <p>{event.reason}</p>}</div>
+        </details>)}
+    </div>
+  </>
+}
 
 export default function SystemHealth() {
   const [health, setHealth] = useState<Health | null>(null)
@@ -17,6 +68,7 @@ export default function SystemHealth() {
   const [updatedAt, setUpdatedAt] = useState<number | null>(null)
   const [refreshToken, setRefreshToken] = useState(0)
   const [sensorFilter, setSensorFilter] = useState<SensorFilter>('all')
+  const [endpointId, setEndpointId] = useState('')
 
   useEffect(() => {
     let active = true
@@ -66,6 +118,7 @@ export default function SystemHealth() {
   </div>
 
   const sensorCount = health.sensors.length
+  const endpoint = health.endpoints?.find(item => item.id === endpointId)
   const lastChecked = updatedAt ? new Date(updatedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' }) : '—'
 
   return <div className="system-health">
@@ -120,8 +173,13 @@ export default function SystemHealth() {
     </section>
 
     <section className="live-panel system-assets" aria-labelledby="asset-inventory-title">
-      <div className="live-panel-heading"><div><span className="live-kicker">ASSET INVENTORY</span><h2 id="asset-inventory-title">Observed network identities</h2></div><span>{health.assets.length} addresses · all archived captures</span></div>
-      <div className="system-assets-scroll"><table><thead><tr><th>Address</th><th>Observed as</th><th>Protocols</th><th>Events</th><th>First seen</th><th>Last seen</th></tr></thead><tbody>{health.assets.map(asset => <tr key={asset.address}><td><strong>{asset.address}</strong></td><td>{asset.roles.replaceAll(',', ', ')}</td><td>{asset.protocols.replaceAll(',', ', ') || '—'}</td><td>{asset.eventCount.toLocaleString()}</td><td>{observedAt(asset.firstSeenMs)}</td><td>{observedAt(asset.lastSeenMs)}</td></tr>)}</tbody></table></div>
+      <div className="live-panel-heading"><div><span className="live-kicker">ASSET INVENTORY</span><h2 id="asset-inventory-title">{endpoint ? endpoint.id : 'Observed network identities'}</h2></div>
+        {Boolean(health.endpoints?.length) ? <select className="system-endpoint-picker" aria-label="Browse monitored endpoints" value={endpoint?.id ?? ''} onChange={event => setEndpointId(event.target.value)}>
+          <option value="">All network identities</option>{health.endpoints?.map(item => <option key={item.id} value={item.id}>{item.id} · {item.address}</option>)}
+        </select> : <span>{health.assets.length} addresses · all archived captures</span>}
+      </div>
+      {endpoint ? <EndpointTimeline key={`${endpoint.id}:${endpoint.address}`} endpoint={endpoint} />
+        : <div className="system-assets-scroll"><table><thead><tr><th>Address</th><th>Observed as</th><th>Protocols</th><th>Events</th><th>First seen</th><th>Last seen</th></tr></thead><tbody>{health.assets.map(asset => <tr key={asset.address}><td><strong>{asset.address}</strong></td><td>{asset.roles.replaceAll(',', ', ')}</td><td>{asset.protocols.replaceAll(',', ', ') || '—'}</td><td>{asset.eventCount.toLocaleString()}</td><td>{observedAt(asset.firstSeenMs)}</td><td>{observedAt(asset.lastSeenMs)}</td></tr>)}</tbody></table></div>}
     </section>
   </div>
 }

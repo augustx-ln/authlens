@@ -9,9 +9,11 @@ import struct
 import subprocess
 import sys
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from pathlib import Path
 from urllib.request import Request, urlopen
+
+from network_service_signals import dns_reply, service_replies, service_signal, smtp_commands
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_LAB = SCRIPT_DIR.parent.parent / "Harborline-Lab"
@@ -53,6 +55,9 @@ DEFENDED_IPS.update({BIND_IP, vmware_gateway()})
 SESSION_ID = secrets.token_hex(12)
 SEQUENCE = 0
 PENDING_FLOWS = defaultdict(lambda: [0, 0])
+PENDING_SERVICES = {}
+PENDING_DNS_FLOWS = {}
+RECENT_SMTP_SEGMENTS = OrderedDict()
 LAST_FLUSH = time.monotonic()
 LAST_COLLECTOR_ERROR = None
 NEXT_OUTBOX_RETRY = 0.0
@@ -203,6 +208,8 @@ def dns_question(payload, tcp=False):
         if len(payload) < 2:
             return None
         length = int.from_bytes(payload[:2], "big")
+        if length > len(payload) - 2:
+            return None
         payload = payload[2:2 + length]
     if len(payload) < 12:
         return None
@@ -236,6 +243,17 @@ def dns_question(payload, tcp=False):
     return query, dns_type
 
 
+def queue_service(flow_key, signal_key, at_ms, action, direction, **metadata):
+    source, destination, source_port, destination_port, protocol = flow_key
+    PENDING_SERVICES.setdefault((flow_key, signal_key), {
+        "sourceIp": source, "destinationIp": destination,
+        "sourcePort": source_port, "destinationPort": destination_port,
+        "protocol": protocol, "direction": direction,
+        "serviceAction": action, "observedAtMs": at_ms,
+        **metadata,
+    })
+
+
 def observe(frame, observed_at_ms):
     if len(frame) < 34:
         return
@@ -260,9 +278,11 @@ def observe(frame, observed_at_ms):
     protocol_number = frame[offset + 9]
     source = str(ipaddress.ip_address(frame[offset + 12:offset + 16]))
     destination = str(ipaddress.ip_address(frame[offset + 16:offset + 20]))
-    if destination not in DEFENDED_IPS:
+    incoming = destination in DEFENDED_IPS
+    if not incoming and (source not in DEFENDED_IPS or protocol_number != 6):
         return
     transport = offset + header_length
+    packet_end = min(len(frame), offset + int.from_bytes(frame[offset + 2:offset + 4], "big"))
     source_port = destination_port = None
     payload = b""
     if protocol_number == 17:
@@ -270,7 +290,8 @@ def observe(frame, observed_at_ms):
             return
         source_port, destination_port = struct.unpack_from("!HH", frame, transport)
         protocol = "UDP"
-        payload = frame[transport + 8:]
+        udp_end = transport + int.from_bytes(frame[transport + 4:transport + 6], "big")
+        payload = frame[transport + 8:min(packet_end, udp_end)]
     elif protocol_number == 6:
         if len(frame) < transport + 20:
             return
@@ -279,37 +300,69 @@ def observe(frame, observed_at_ms):
         if tcp_header < 20 or len(frame) < transport + tcp_header:
             return
         protocol = "TCP"
-        payload = frame[transport + tcp_header:]
+        payload = frame[transport + tcp_header:packet_end]
     elif protocol_number == 1:
         protocol = "ICMP"
     else:
         return
 
     flow_key = (source, destination, source_port, destination_port, protocol)
+    complete_payload = payload and source_port and destination_port and not fragment & 0x2000
+    if protocol == "TCP" and source in DEFENDED_IPS and complete_payload:
+        tcp_sequence = int.from_bytes(frame[transport + 4:transport + 8], "big")
+        for offset, action, status in service_replies(payload, source_port):
+            key = (action, (tcp_sequence + offset) & 0xFFFFFFFF)
+            metadata = {"serviceStatus": status} if status is not None else {}
+            queue_service(flow_key, key, observed_at_ms, action, "outbound", **metadata)
+
+    if not incoming:
+        return
     PENDING_FLOWS[flow_key][0] += len(frame)
     PENDING_FLOWS[flow_key][1] += 1
-    if destination_port == 53 and protocol in ("UDP", "TCP"):
-        question = dns_question(payload, tcp=protocol == "TCP")
-        if question:
-            query, dns_type = question
-            send({
-                "sourceIp": source,
-                "destinationIp": destination,
-                "sourcePort": source_port,
-                "destinationPort": destination_port,
-                "protocol": "DNS",
-                "direction": "inbound",
-                "dnsQuery": query,
-                "dnsType": dns_type,
-                "bytesSent": 0,
-                "bytesReceived": len(frame),
-                "observedAtMs": observed_at_ms,
-            })
+    if complete_payload:
+        if dns_reply(payload, protocol, source_port):
+            PENDING_DNS_FLOWS[flow_key] = "dnsReply"
+        if destination_port == 53:
+            question = dns_question(payload, tcp=protocol == "TCP")
+            if question:
+                PENDING_DNS_FLOWS[flow_key] = "dnsRequest"
+                query, dns_type = question
+                send({
+                    "sourceIp": source,
+                    "destinationIp": destination,
+                    "sourcePort": source_port,
+                    "destinationPort": destination_port,
+                    "protocol": "DNS",
+                    "direction": "inbound",
+                    "dnsQuery": query,
+                    "dnsType": dns_type,
+                    "bytesSent": 0,
+                    "bytesReceived": len(frame),
+                    "observedAtMs": observed_at_ms,
+                })
+        if protocol == "TCP" and destination_port == 25:
+            tcp_sequence = int.from_bytes(frame[transport + 4:transport + 8], "big")
+            for offset, action in smtp_commands(payload):
+                signal_key = (action, (tcp_sequence + offset) & 0xFFFFFFFF)
+                key = (flow_key, signal_key)
+                previous = RECENT_SMTP_SEGMENTS.get(key)
+                if previous is not None and observed_at_ms - previous <= 60_000:
+                    continue
+                RECENT_SMTP_SEGMENTS[key] = observed_at_ms
+                RECENT_SMTP_SEGMENTS.move_to_end(key)
+                if len(RECENT_SMTP_SEGMENTS) > 4096:
+                    RECENT_SMTP_SEGMENTS.popitem(last=False)
+                queue_service(flow_key, signal_key, observed_at_ms, action, "inbound")
+        service = service_signal(payload, protocol, destination_port)
+        if service:
+            action, method, path = service
+            metadata = {"httpMethod": method, "httpPath": path} if method is not None else {}
+            queue_service(flow_key, service, observed_at_ms, action, "inbound", **metadata)
 
 
 def flush_flows(observed_at_ms=None):
     global LAST_FLUSH
-    events = []
+    events = list(PENDING_SERVICES.values())
     for (source, destination, source_port, destination_port, protocol), (byte_count, packet_count) in list(PENDING_FLOWS.items()):
         event = {
             "sourceIp": source,
@@ -325,10 +378,15 @@ def flush_flows(observed_at_ms=None):
             event["sourcePort"] = source_port
         if destination_port is not None:
             event["destinationPort"] = destination_port
+        dns_flag = PENDING_DNS_FLOWS.get((source, destination, source_port, destination_port, protocol))
+        if dns_flag:
+            event[dns_flag] = True
         events.append(event)
     if events and not queue_events(events):
         raise RuntimeError(f"Could not durably queue {len(events)} network flows; the flow buffer remains in memory")
     PENDING_FLOWS.clear()
+    PENDING_SERVICES.clear()
+    PENDING_DNS_FLOWS.clear()
     LAST_FLUSH = time.monotonic()
 
 
@@ -370,7 +428,7 @@ def capture_cycle():
                 record = stream.read(16)
                 if len(record) < 16:
                     stream.seek(position)
-                    if PENDING_FLOWS and time.monotonic() - LAST_FLUSH >= FLOW_SECONDS:
+                    if (PENDING_FLOWS or PENDING_SERVICES) and time.monotonic() - LAST_FLUSH >= FLOW_SECONDS:
                         flush_flows()
                     if CAPTURE.stat().st_size >= MAX_CAPTURE_BYTES:
                         return
@@ -395,7 +453,7 @@ def capture_cycle():
                 process.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 process.kill()
-        if PENDING_FLOWS:
+        if PENDING_FLOWS or PENDING_SERVICES:
             flush_flows()
         try:
             CAPTURE.unlink()

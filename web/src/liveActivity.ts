@@ -37,7 +37,21 @@ const actionLabels: Record<string, string> = {
   windows_scheduled_task_created: 'Windows scheduled task created',
   windows_log_cleared: 'Windows security log cleared',
   windows_eventlog_disabled: 'Windows Event Log configuration changed',
+  ssh_login_failed: 'Failed SSH sign-in', ssh_login_succeeded: 'Successful SSH sign-in',
   network_flow: 'Network flow observed', dns_query: 'DNS query observed',
+  dns_request_flow: 'DNS query flow observed', dns_reply_flow: 'DNS reply observed',
+  http_request_observed: 'HTTP request observed',
+  http_response_observed: 'HTTP response observed',
+  smtp_vrfy_observed: 'SMTP VRFY request',
+  smtp_expn_observed: 'SMTP EXPN request',
+  smtp_reply_observed: 'SMTP reply observed',
+  irc_welcome_observed: 'IRC welcome observed',
+  vnc_greeting_observed: 'VNC server greeting observed',
+  mysql_greeting_observed: 'MySQL server greeting observed',
+  smb_negotiate_observed: 'SMB negotiation requested',
+  rpc_program_lookup_observed: 'RPC program lookup requested',
+  rpc_program_list_observed: 'RPC program list requested',
+  nfs_export_list_observed: 'NFS export list requested',
   icmp_destination_unreachable_allowed: 'Allowed ICMP destination unreachable',
   icmp_time_exceeded_allowed: 'Allowed ICMP time exceeded', icmp_packet_allowed: 'Allowed ICMP packet',
   icmp_destination_unreachable_blocked: 'Blocked ICMP destination unreachable',
@@ -46,6 +60,25 @@ const actionLabels: Record<string, string> = {
 
 export function activityLabel(event: { action?: string; detail: string }) {
   return event.action ? actionLabels[event.action] ?? event.action : event.detail
+}
+
+const serviceTypes: Record<string, string> = {
+  http_request_observed: 'HTTP', http_response_observed: 'HTTP',
+  smtp_vrfy_observed: 'SMTP', smtp_expn_observed: 'SMTP', smtp_reply_observed: 'SMTP',
+  irc_welcome_observed: 'IRC', vnc_greeting_observed: 'VNC', mysql_greeting_observed: 'MySQL',
+  smb_negotiate_observed: 'SMB',
+  rpc_program_lookup_observed: 'RPC', rpc_program_list_observed: 'RPC',
+  nfs_export_list_observed: 'NFS',
+}
+
+export function activityType(event: { action?: string; kind: string }) {
+  return (event.action && serviceTypes[event.action]) || (
+    event.kind === 'connection' ? 'TCP' : event.kind === 'network' ? 'FLOW' : event.kind.toUpperCase()
+  )
+}
+
+export function isRawNetworkFlow(event: { action?: string; kind: string }) {
+  return event.kind === 'network' && !(event.action && serviceTypes[event.action])
 }
 
 export function activityBuckets(

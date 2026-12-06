@@ -72,6 +72,20 @@ The private `Harborline-Lab` folder also contains an optional Windows event sens
 
 **Download capture .evtx** exports archived events from the active capture, in numbered EVTX parts kept below the analyzer's 25 MB file limit. Each click downloads the next part from the same archive snapshot, newest part first. The status line shows the counts and sequence range. Open each part separately in the analyzer. These are synthetic `AuthLens-LiveLab` records in the Windows Application channel, not Security events collected from the host. Open `http://localhost:3000/` to analyze a part with the matching local build; the monitor is at `/monitor`. The file analyzer recognizes these live monitor records alongside its supported Windows Security and Linux auth/audit events.
 
+The VMnet8 sensor can also recognize cleartext HTTP request lines, SMB negotiation, ONC RPC program lookups and listings, and NFS mount service export-list requests. AuthLens links these observations to service-specific findings. HTTP paths exclude query strings and fragments. Headers, response contents, and raw packet data are not submitted. This parser observes complete requests visible in a single packet; encrypted or split requests require another source of evidence. Parsed DNS queries and replies remain in the flow history and are excluded from generic service-scan counts.
+
+Responses from defended targets can produce separate events for HTTP status codes and for recognized IRC, VNC, and MySQL greetings. SMTP events retain the VRFY or EXPN command name and recognized 252 or 502 reply codes. Three enumeration requests from one source to the same SMTP service within one minute raise a finding. Greeting text, SMTP arguments, and response bodies stay out of event metadata. A bare TCP handshake remains a flow observation.
+
+### Linux endpoint log pilot
+
+The optional `authlens-syslog` receiver runs on the Windows defender and accepts classic UDP syslog SSH authentication messages from a configured set of machines. Use it on an isolated lab subnet. Configure the Windows firewall to admit the chosen UDP port only on the receiver interface and from approved source addresses. Configure each endpoint's existing syslog daemon to forward its SSH authentication records to that listener.
+
+Set `AUTHLENS_ENDPOINT_TOKEN` to the same randomly generated 32-byte hex secret for the AuthLens monitor and receiver. Compose passes the variable through to the monitor; keep the secret in private environment configuration. Set `AUTHLENS_SYSLOG_BIND` to the defender's local lab IP and UDP port, and `AUTHLENS_SYSLOG_SOURCES` to comma-separated `sender-ip=endpoint-id` pairs, such as `192.0.2.10=linux-lab,192.0.2.11=linux-test` with your own addresses. Keep the ID when a device changes IP. From the repository root, launch `cargo run --locked -p authlens-lab --bin authlens-syslog`. The receiver forwards normalized events to the monitor over Windows loopback at port 3000 by default. `AUTHLENS_SYSLOG_MONITOR_PORT` can select another local monitor port.
+
+In **Detection & coverage → Asset inventory**, select an endpoint to browse its archived host events or network activity associated with its latest address. The legacy feed uses collector receipt time and remains unauthenticated at the sending device. The receiver retries with a 512-event in-memory queue and reports overflows to stderr. The archive acknowledges event writes before the receiver removes them from the queue. This pilot covers OpenSSH login outcomes. It is independent of the Harborline bank.
+
+For a background receiver on Windows, build once with `cargo build --locked -p authlens-lab --bin authlens-syslog`. Run `scripts/start-endpoint-syslog.ps1 -EnvFile <private-monitor-env-file> -Sources <sender-ip=endpoint-id>` to start listening on VMnet8 UDP 514. Use `-ListenAddress` to choose a different isolated interface. The script starts the receiver for the current Windows session and prints its PID.
+
 1. Start Docker Desktop in Linux-container mode. In PowerShell, find the Windows address on the network shared with Kali:
 
    ```powershell

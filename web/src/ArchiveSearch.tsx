@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
-import { activityLabel } from './liveActivity.ts'
+import { activityLabel, activityType } from './liveActivity.ts'
 import './ArchiveSearch.css'
 
 type ArchivedEvent = {
@@ -438,7 +438,7 @@ export default function ArchiveSearch() {
         <div className="archive-search-actions"><button className="archive-search-filter-toggle" type="button" aria-expanded={filtersExpanded} onClick={() => setFiltersExpanded(!filtersExpanded)}>Filters{activeFilterCount > 0 && <span>{activeFilterCount}</span>}</button><button className="archive-search-submit" type="submit" disabled={busy}>{busy && <span className="archive-search-spinner" aria-hidden="true" />}{busy ? 'Searching…' : 'Search evidence'}</button>{(query || activeFilterCount > 0) && <button className="archive-search-reset" type="button" onClick={clearFilters} disabled={busy}>Clear</button>}</div>
       </div>
       {filtersExpanded && <div className="archive-search-filters">
-        <label><span>Event type</span><select value={kind} onChange={event => setKind(event.target.value)}><option value="all">All event types</option><option value="http">HTTP</option><option value="connection">TCP probes</option><option value="network">Network flows</option><option value="dns">DNS</option><option value="icmp">ICMP</option><option value="host">Windows host</option></select></label>
+        <label><span>Event type</span><select value={kind} onChange={event => setKind(event.target.value)}><option value="all">All event types</option><option value="http">HTTP</option><option value="connection">TCP probes</option><option value="network">Network flows</option><option value="dns">DNS</option><option value="icmp">ICMP</option><option value="host">Host events</option></select></label>
         <label><span>Source IP</span><input maxLength={64} value={source} onChange={event => setSource(event.target.value)} placeholder="Any source" /></label>
         <label><span>Destination IP</span><input maxLength={64} value={destination} onChange={event => setDestination(event.target.value)} placeholder="Any destination" /></label>
         <label><span>From</span><input type="datetime-local" value={from} onChange={event => setFrom(event.target.value)} /></label>
@@ -471,7 +471,7 @@ export default function ArchiveSearch() {
           return <article className={'archive-search-event' + (selected ? ' is-selected' : '')} key={key}>
             <button className="archive-search-row" type="button" role="row" aria-pressed={selected} aria-label={`${selected ? 'Hide' : 'Show'} details for ${label} from ${event.source}`} onClick={() => setExpandedEvent(selected ? '' : key)}>
               <span className="archive-search-time" role="cell"><time dateTime={new Date(event.atMs).toISOString()}><span>{dateFormat.format(event.atMs)}</span><strong>{timeFormat.format(event.atMs)}</strong></time></span>
-                <span className="archive-search-signal" role="cell"><span className={'archive-search-kind is-' + event.kind}>{kindLabel(event.kind)}</span><span className="archive-search-signal-copy"><strong>{label}</strong><small>{event.detail}</small>{context !== '—' && <small className="archive-search-event-context">{context}{contextType && contextType !== context ? ' · ' + contextType : ''}</small>}<small className="archive-search-compact-path" title={`${endpoint(event.source, event.sourcePort)} → ${target}`}>{endpoint(event.source, event.sourcePort)} → {target}</small></span></span>
+                <span className="archive-search-signal" role="cell"><span className={'archive-search-kind is-' + event.kind}>{activityType(event)}</span><span className="archive-search-signal-copy"><strong>{label}</strong><small>{event.detail}</small>{context !== '—' && <small className="archive-search-event-context">{context}{contextType && contextType !== context ? ' · ' + contextType : ''}</small>}<small className="archive-search-compact-path" title={`${endpoint(event.source, event.sourcePort)} → ${target}`}>{endpoint(event.source, event.sourcePort)} → {target}</small></span></span>
               <span className="archive-search-path" role="cell"><span title={endpoint(event.source, event.sourcePort)}>{endpoint(event.source, event.sourcePort)}</span><span className="archive-search-path-arrow" aria-hidden="true">→</span><span title={target}>{target}</span></span>
               <span className="archive-search-result" role="cell"><span className={'archive-search-result-value ' + resultTone(event)} title={result}>{result}</span><svg className={selected ? 'is-open' : ''} aria-hidden="true" viewBox="0 0 20 20"><path d="m6 8 4 4 4-4"/></svg></span>
             </button>

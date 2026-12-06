@@ -10,6 +10,7 @@ repository = "https://github.com/augustx-ln/authlens"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+authlens-endpoint = { path = "../endpoint" }
 evtx = { version = "0.15.1", default-features = false }
 js-sys = "0.3"
 roxmltree = "0.20"

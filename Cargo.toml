@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/analyzer", "crates/lab"]
+members = ["crates/analyzer", "crates/endpoint", "crates/lab"]
 resolver = "2"
 
 [profile.release]
