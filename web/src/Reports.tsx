@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { PrintableCaptureReport } from './PrintableCaptureReport'
 import './Reports.css'
 
 type Capture = { id: string; title: string; notes: string; review: string; status: string; createdAtMs: number; updatedAtMs: number; eventCount: number; firstSequence?: number | null; lastSequence?: number | null }
 type Count = { label: string; count: number }
 type Finding = { id: string; title: string; severity: string; source: string; evidence: string; firstMs: number; lastMs: number; count: number; eventIds?: number[]; technique: string; techniqueName: string; triageStatus?: string; assignee?: string; analystNote?: string }
-type Report = { generatedAtMs: number; capture: Capture; eventTypes: Count[]; topSources: Count[]; findings: Finding[]; httpErrors: number }
+export type Report = { generatedAtMs: number; capture: Capture; eventTypes: Count[]; topSources: Count[]; findings: Finding[]; httpErrors: number }
 
 const when = (value: number) => new Date(value).toLocaleString()
 const words = (value: string) => value.replaceAll('_', ' ').replaceAll('-', ' ')
@@ -232,5 +233,15 @@ export default function Reports() {
       </aside>
       </div>
     </div>}
+    {report && <PrintableCaptureReport
+      report={report}
+      findings={orderedFindings}
+      timeline={timelineFindings}
+      highFindings={highFindings}
+      needsReview={needsReview}
+      attackReference={attackReference}
+      triage={triage}
+      eventTypeLabel={eventTypeLabel}
+    />}
   </section>
 }

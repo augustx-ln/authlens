@@ -1,0 +1,107 @@
+.capture-print-document { display: none; }
+
+@page authlens-report {
+  size: A4;
+  margin: 16mm 17mm 17mm;
+
+  @bottom-left {
+    content: 'AuthLens | Capture investigation report';
+    color: #52616a;
+    font: 9pt Arial, sans-serif;
+  }
+
+  @bottom-right {
+    content: 'Page ' counter(page) ' of ' counter(pages);
+    color: #52616a;
+    font: 9pt Arial, sans-serif;
+  }
+}
+
+@media print {
+  html:has(> body > .capture-print-document),
+  body:has(> .capture-print-document) {
+    min-width: 0;
+    min-height: 0;
+    background: white;
+    color-scheme: light;
+  }
+
+  body:has(> .capture-print-document) > :not(.capture-print-document) { display: none !important; }
+
+  .capture-print-document {
+    display: block;
+    page: authlens-report;
+    color: #18242c;
+    font: 11pt/1.4 Arial, sans-serif;
+    overflow-wrap: anywhere;
+    orphans: 2;
+    widows: 2;
+  }
+
+  .capture-print-document > header {
+    padding-bottom: 3mm;
+    border-bottom: 1pt solid #1a5750;
+    break-inside: avoid-page;
+  }
+
+  .capture-print-document h1,
+  .capture-print-document h2,
+  .capture-print-document h3 {
+    line-height: 1.22;
+    break-after: avoid-page;
+  }
+
+  .capture-print-document h1 { margin: 1mm 0 2mm; font-size: 24pt; }
+  .capture-print-document h2 { margin: 5mm 0 2mm; font-size: 15pt; color: #1a5750; }
+  .capture-print-document h3 { margin: 0 0 1.5mm; font-size: 12pt; }
+  .capture-print-document p { margin: 0 0 1.5mm; }
+  .capture-print-document .print-report-label { color: #1a5750; font-size: 11pt; font-weight: 700; }
+  .capture-print-document .print-report-capture { font-size: 13pt; font-weight: 700; }
+  .capture-print-document .print-report-metadata { color: #42535e; }
+  .capture-print-document .print-report-note { white-space: pre-wrap; }
+  .capture-print-document a { color: #1a5750; text-decoration: underline; }
+
+  .print-report-scope { margin: 0; }
+  .print-report-scope > div {
+    display: grid;
+    grid-template-columns: 47mm 1fr;
+    gap: 3mm;
+    padding: 1mm 0;
+    border-bottom: .5pt solid #d0d8dd;
+    break-inside: avoid-page;
+  }
+  .print-report-scope dt { font-weight: 700; }
+  .print-report-scope dd { margin: 0; }
+
+  .print-report-finding {
+    margin-top: 3mm;
+    padding-top: 2.5mm;
+    border-top: .5pt solid #afbfc7;
+  }
+  .print-report-finding-heading { break-inside: avoid-page; break-after: avoid-page; }
+
+  .capture-print-document table { width: 100%; border-collapse: collapse; text-align: left; }
+  .capture-print-document thead { display: table-header-group; break-after: avoid-page; background: transparent; }
+  .capture-print-document tr { break-inside: avoid-page; }
+  .capture-print-document th,
+  .capture-print-document td {
+    height: auto;
+    padding: 1.35mm 2mm;
+    border: 0;
+    border-bottom: .5pt solid #d0d8dd;
+    color: inherit;
+    font: inherit;
+    vertical-align: top;
+  }
+  .capture-print-document thead th { border-bottom-color: #1a5750; font-weight: 700; }
+  .print-report-timeline td { width: 27%; font-variant-numeric: tabular-nums; }
+  .print-report-counts th:last-child,
+  .print-report-counts td:last-child { text-align: right; }
+  .print-report-appendix { break-inside: avoid-page; }
+  .print-report-appendix-tables {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6mm;
+  }
+  .capture-print-document .print-report-appendix-note { margin-top: 3mm; }
+}

@@ -303,25 +303,6 @@
   .report-context-panel:last-child:nth-child(odd) { grid-column: auto; }
 }
 
-@page { margin: 14mm; }
-@media print {
-  .live-topbar, .live-heading, .report-toolbar { display: none !important; }
-  .live-shell, .live-main, .live-workspace { height: auto !important; overflow: visible !important; background: white !important; color: #111 !important; }
-  .live-main, .live-workspace { width: 100% !important; padding: 0 !important; }
-  .capture-report { display: block; color: #111 !important; font-size: 12pt; }
-  .report-document { gap: 10px; }
-  .report-record, .report-metrics article, .report-findings-panel, .report-context-panel,
-  .report-finding-facts > div, .report-finding-note { border-color: #b8c1c5 !important; background: white !important; }
-  .report-record *, .report-metrics *, .report-findings-panel *, .report-context-panel * { color: #111 !important; }
-  .report-board { grid-template-columns: minmax(0, 1.6fr) minmax(250px, .8fr); }
-  .report-findings-list { max-height: none; overflow: visible; }
-  .report-finding-summary { min-height: 54px; }
-  .report-finding:not(.is-expanded) { break-inside: avoid; }
-  .report-finding-details { display: grid !important; }
-  .report-expand-mark { display: none; }
-  .report-spinner { display: none; }
-}
-
 /* ATT&CK-led report layout: compact on screen and complete on paper. */
 .report-document { gap: 12px; }
 .report-kicker,
@@ -477,40 +458,3 @@
 .report-tactic-list::-webkit-scrollbar-thumb,
 .report-coverage-scroll::-webkit-scrollbar-thumb,
 .report-timeline > .report-table-wrap::-webkit-scrollbar-thumb { border: 2px solid #111e28; border-radius: 999px; background: #45616d; }
-
-@media print {
-  .live-topbar, .live-heading, .report-toolbar, .report-filters, .report-expand-mark { display: none !important; }
-  .live-shell, .live-main, .live-workspace { height: auto !important; min-height: 0 !important; overflow: visible !important; background: #fff !important; color: #111 !important; }
-  .live-main, .live-workspace { width: 100% !important; padding: 0 !important; }
-  .capture-report { display: block; color: #111 !important; font-size: 11pt; }
-  .report-document { display: grid; gap: 7mm; }
-  .report-record, .report-assessment, .report-section, .report-metrics article,
-  .report-assessment-stats, .report-assessment-stats > div, .report-tactic,
-  .report-coverage-panel, .report-finding, .report-finding-details,
-  .report-finding-facts > div, .report-finding-note { border-color: #b8c1c5 !important; background: #fff !important; color: #111 !important; }
-  .report-record *, .report-assessment *, .report-section *, .report-metrics *, .report-finding * { color: #111 !important; }
-  .report-section-heading { background: #f2f5f6 !important; }
-  .report-method-note, .report-coverage-note, .report-section-heading > span { color: #444 !important; }
-  .report-findings-list { max-height: none !important; overflow: visible !important; }
-  .report-main-grid { grid-template-columns: minmax(0, 1fr) !important; gap: 7mm; }
-  .report-context-rail { display: grid; grid-template-columns: minmax(0, 1fr); gap: 7mm; }
-  .report-finding.is-filtered { display: block !important; }
-  .report-empty.is-filter-empty { display: none !important; }
-  .report-finding-details.is-collapsed { display: grid !important; }
-  .report-finding-summary { min-height: 48px; border-bottom: 1px solid #d7dddf; background: #fff !important; color: #111 !important; }
-  .report-finding { break-inside: avoid-page; }
-  .report-finding-details { animation: none !important; }
-  .report-table { min-width: 0; }
-  .report-table thead { display: table-header-group; }
-  .report-table tr { break-inside: avoid; }
-  .report-table-wrap { overflow: visible; }
-  .report-tactic-list { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .report-tactic-list { max-height: none; overflow: visible; }
-  .report-timeline:not([open]) > :not(summary) { display: block !important; }
-  .report-timeline > summary { border-bottom: 1px solid #d7dddf; }
-  .report-timeline > summary::after { display: none; }
-  .report-timeline > .report-table-wrap,
-  .report-coverage-scroll { max-height: none; overflow: visible; }
-  .report-coverage-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .report-spinner { display: none; }
-}
